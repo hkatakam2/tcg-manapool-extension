@@ -326,7 +326,7 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
         <div class="price-headline-box">
           <div class="price-col-label">Mana Pool</div>
           <div class="market-price mono">${fmtMoney(mp?.lowPrice)}</div>
-          <div class="market-sub">Lowest · $0 buyer fee</div>
+          <div class="market-sub">Lowest item · +ship</div>
         </div>
       </div>
       <div class="compare-table">
@@ -334,6 +334,11 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
           <span>Metric</span>
           <span>TCGplayer</span>
           <span>Mana Pool</span>
+        </div>
+        <div class="compare-row">
+          <span>Lowest Item</span>
+          <span class="mono">${fmtMoney(tcg?.lowestPrice)}</span>
+          <span class="mono">${fmtMoney(mp?.lowPrice)}</span>
         </div>
         <div class="compare-row">
           <span>Market</span>
