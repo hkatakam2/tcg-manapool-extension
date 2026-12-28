@@ -13,12 +13,12 @@ A zero-backend Chrome Manifest V3 Side Panel extension for viewing **Magic: The 
 ## How It Works (Zero API Keys, Zero Backend)
 
 - **Mana Pool Sealed Export**: Fetches the public CDN snapshot from `https://manapool.com/api/v1/prices/sealed` (~2,200+ English sealed products) and caches it in `chrome.storage.local` for 10 minutes with `ETag` (`If-None-Match` / `304 Not Modified`) support. Builds instant in-memory bidirectional maps: `tcgplayer_product_id ↔ manapool_slug`.
-- **Mana Pool Market Depth**: Fetches `https://manapool.com/sealed/{slug}/__data.json` (cached 5 minutes in memory) for live top 5 order-book listings, seller count, and 5th-unit price.
+- **Mana Pool Market Depth**: Fetches `https://manapool.com/sealed/{slug}/__data.json` (cached 5 minutes in memory) for seller count, listed median, 5th-unit price, and grouped market depth bands (`At Low`, `+1–5%`, `+5–10%`, `+10–20%`, `+20%+`).
 - **TCGplayer Product Details, Depth & Recent Sales**: Fetches:
   - `https://mp-search-api.tcgplayer.com/v2/product/{id}/details` (summary prices, listings, sellers)
-  - `https://mp-search-api.tcgplayer.com/v1/product/{id}/listings` (top 5 landed listings, Gold/Verified floor, 5th-unit landed price)
+  - `https://mp-search-api.tcgplayer.com/v1/product/{id}/listings` (up to 50 listings grouped into the same `At Low` / `+1–5%` / `+5–10%` / `+10–20%` / `+20%+` landed-price bands, plus 5th-unit price)
   - `https://mpapi.tcgplayer.com/v2/product/{id}/latestsales` (last 5 sales, weighted average, total units sold)
-  All cached 5 minutes in memory.
+  All cached 5 minutes in memory. Both views share the same card order: Product → Prices → Recent Sales → Market Depth.
 
 ## Default Fee Formulas
 

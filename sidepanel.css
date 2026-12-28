@@ -465,6 +465,22 @@ html, body {
   border: 1px solid var(--border);
 }
 
+.depth-row-empty {
+  opacity: 0.55;
+}
+
+.depth-band-label {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text);
+}
+
+.sales-empty {
+  padding: 10px 12px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
 .depth-note {
   padding: 0 12px 9px;
   font-size: 10px;

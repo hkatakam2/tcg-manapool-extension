@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDepthBands,
   unflattenSvelteKitData,
   parseManaPoolDepthPayload,
   normalizeTcgplayerListings,
@@ -101,8 +102,10 @@ test('parseManaPoolDepthPayload parses NDJSON SvelteKit stream, filters EN, sort
   assert.equal(parsed.sellerCount, 5); // seller-a appears twice
   assert.equal(parsed.totalQuantity, 13);
   assert.equal(parsed.lowPrice, 39.98);
+  assert.equal(parsed.medianPrice, 41.75); // middle of [39.98, 40, 41.5, 42, 43, 44]
   assert.equal(parsed.fifthUnitPrice, 40); // qty 2 at 39.98 + qty 3 at 40.00 => 5
   assert.equal(parsed.topListings.length, 5);
+  assert.equal(parsed.bands.length, 5);
   assert.equal(parsed.topListings[0].price, 39.98);
   assert.equal(parsed.topListings[0].cumulativeQty, 2);
   assert.equal(parsed.topListings[1].price, 40);
@@ -194,9 +197,49 @@ test('normalizeTcgplayerListings sorts by landed price, computes verifiedFloor a
   assert.equal(out.topListings[2].cumulativeQty, 6);
   assert.equal(out.verifiedFloor, 42.93);
   assert.equal(out.fifthUnitPrice, 43.99);
+  assert.equal(out.fetchedListings, 3);
+  assert.equal(out.totalQuantity, 6);
+  assert.equal(out.isPartial, true);
+  assert.equal(out.lowPrice, 42.93);
+  assert.equal(out.bands.length, 5);
+  assert.equal(out.bands[0].quantity, 3); // 42.93 x1 + 42.95 x2 <= 43.36
+  assert.equal(out.bands[1].quantity, 3); // 43.99 x3 in (43.37..45.08)
+  assert.equal(out.bands[4].cumulativeQty, 6);
 
   assert.equal(normalizeTcgplayerListings(null), null);
   assert.equal(normalizeTcgplayerListings({ results: [{ results: [] }] }), null);
+});
+
+test('buildDepthBands groups sorted listings into exact percentage bands with empty bands and cumulative totals', () => {
+  assert.deepEqual(buildDepthBands([], 'price'), []);
+  assert.deepEqual(buildDepthBands([{ price: 0, quantity: 1 }], 'price'), []);
+
+  // low = 40.00 -> c1 = 40.40, c5 = 42.00, c10 = 44.00, c20 = 48.00
+  const listings = [
+    { price: 40.0, quantity: 2 },   // At Low
+    { price: 40.4, quantity: 1 },   // At Low (exact c1 boundary)
+    { price: 42.0, quantity: 3 },   // +1-5% (exact c5 boundary)
+    { price: 45.0, quantity: 4 },   // +10-20% (leaves +5-10% empty)
+    { price: 48.0, quantity: 1 },   // +10-20% (exact c20 boundary)
+    { price: 48.01, quantity: 5 },  // +20%+
+  ];
+
+  const bands = buildDepthBands(listings, 'price');
+  assert.equal(bands.length, 5);
+  assert.deepEqual(
+    bands.map((b) => ({ label: b.label, qty: b.quantity, lst: b.listingCount, cum: b.cumulativeQty })),
+    [
+      { label: 'At Low', qty: 3, lst: 2, cum: 3 },
+      { label: '+1–5%', qty: 3, lst: 1, cum: 6 },
+      { label: '+5–10%', qty: 0, lst: 0, cum: 6 },
+      { label: '+10–20%', qty: 5, lst: 2, cum: 11 },
+      { label: '+20%+', qty: 5, lst: 1, cum: 16 },
+    ]
+  );
+  assert.equal(bands[0].minPrice, 40);
+  assert.equal(bands[0].maxPrice, 40.4);
+  assert.equal(bands[4].minPrice, 48.01);
+  assert.equal(bands[4].maxPrice, null);
 });
 
 test('normalizeTcgplayerLatestSales computes weighted average, min/max, and caps recentSales at 5', () => {

@@ -247,7 +247,7 @@ async function fetchTcgplayerDepth(productId, forceRefresh = false) {
       body: JSON.stringify({
         filters: { term: { sellerStatus: 'Live', channelId: 0 } },
         from: 0,
-        size: 10,
+        size: 50,
         sort: { field: 'price+shipping', order: 'asc' },
       }),
     }

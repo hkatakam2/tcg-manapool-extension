@@ -171,103 +171,24 @@ function renderNotSealed(c) {
   `;
 }
 
-function renderMpDepthCard(mpDepth) {
-  const rows = mpDepth?.topListings;
-  if (!Array.isArray(rows) || rows.length === 0) return '';
-  const maxQty = Math.max(1, ...rows.map((r) => r.quantity || 0));
-
-  return `
-    <details class="card depth-card" open>
-      <summary class="depth-summary">
-        <span class="section-title">Market Depth</span>
-        <span class="pill pill-muted mono">Top ${rows.length} of ${mpDepth.totalListings}</span>
-      </summary>
-      <div class="depth-list">
-        ${rows
-          .map((row) => {
-            const pct = Math.max(8, Math.round(((row.quantity || 0) / maxQty) * 100));
-            const countryBadge =
-              row.country && row.country !== 'US'
-                ? `<span class="badge-country">${escapeHtml(row.country)}</span>`
-                : '';
-            return `
-              <div class="depth-row">
-                <div class="depth-bar" style="width: ${pct}%"></div>
-                <div class="depth-main">
-                  <div class="depth-left">
-                    <span class="depth-price mono">${fmtMoney(row.price)}</span>
-                    ${countryBadge}
-                  </div>
-                  <div class="depth-right mono">
-                    <span class="depth-qty">×${row.quantity}</span>
-                    <span class="depth-cum">${row.cumulativeQty} cum</span>
-                  </div>
-                </div>
-              </div>
-            `;
-          })
-          .join('')}
-      </div>
-      <div class="depth-note">Item prices · $0 buyer fee · shipping varies by seller</div>
-    </details>
-  `;
-}
-
-function renderTcgDepthCard(listings) {
-  const rows = listings?.topListings;
-  if (!Array.isArray(rows) || rows.length === 0) return '';
-  const maxQty = Math.max(1, ...rows.map((r) => r.quantity || 0));
-
-  return `
-    <details class="card depth-card" open>
-      <summary class="depth-summary">
-        <span class="section-title">Market Depth</span>
-        <span class="pill pill-muted mono">Top ${rows.length} of ${listings.totalListings}</span>
-      </summary>
-      <div class="depth-list">
-        ${rows
-          .map((row) => {
-            const pct = Math.max(8, Math.round(((row.quantity || 0) / maxQty) * 100));
-            const shipSub =
-              row.shippingPrice > 0
-                ? `${fmtMoney(row.price)} + ${fmtMoney(row.shippingPrice)}`
-                : 'Free ship';
-            const trustTag =
-              row.goldSeller || row.verifiedSeller
-                ? `<span class="badge-trust" title="${row.goldSeller ? 'Gold Seller' : 'Verified Seller'}">★</span>`
-                : '';
-            const directTag = row.directSeller
-              ? `<span class="badge-direct">Direct</span>`
-              : '';
-            return `
-              <div class="depth-row">
-                <div class="depth-bar" style="width: ${pct}%"></div>
-                <div class="depth-main">
-                  <div class="depth-left-stack">
-                    <div class="depth-left">
-                      <span class="depth-price mono">${fmtMoney(row.landedPrice)}</span>
-                      ${trustTag}
-                      ${directTag}
-                    </div>
-                    <span class="depth-sub mono">${shipSub}</span>
-                  </div>
-                  <div class="depth-right mono">
-                    <span class="depth-qty">×${row.quantity}</span>
-                    <span class="depth-cum">${row.cumulativeQty} cum</span>
-                  </div>
-                </div>
-              </div>
-            `;
-          })
-          .join('')}
-      </div>
-    </details>
-  `;
-}
-
-function renderTcgSalesCard(latestSales) {
+function renderRecentSalesCard(latestSales, isFromTcg) {
   const rows = latestSales?.recentSales;
-  if (!Array.isArray(rows) || rows.length === 0) return '';
+  const hasSales = Array.isArray(rows) && rows.length > 0;
+
+  if (!hasSales) {
+    const emptyMsg = isFromTcg
+      ? 'Recent sales history is not published by Mana Pool.'
+      : 'No recent sales data available.';
+    return `
+      <details class="card depth-card" open>
+        <summary class="depth-summary">
+          <span class="section-title">Recent Sales</span>
+          <span class="pill pill-muted">Unavailable</span>
+        </summary>
+        <div class="sales-empty">${emptyMsg}</div>
+      </details>
+    `;
+  }
 
   return `
     <details class="card depth-card" open>
@@ -299,57 +220,105 @@ function renderTcgSalesCard(latestSales) {
   `;
 }
 
-function renderOtherPortalCard(isFromTcg, tcg, mp, mpDepth, tcgDepth) {
-  if (isFromTcg) {
-    if (!mp) return '';
-    const listingsLabel = mpDepth
+function renderDepthBandsCard(depth, isFromTcg) {
+  const bands = depth?.bands;
+  if (!Array.isArray(bands) || bands.length === 0) return '';
+
+  const maxBandQty = Math.max(1, ...bands.map((b) => b.quantity || 0));
+  const totalQty = depth.totalQuantity ?? 0;
+  const qtyText = depth.isPartial ? `${totalQty}+` : `${totalQty}`;
+  const totalListings = depth.totalListings ?? 0;
+  const footnote = isFromTcg
+    ? 'Grouped by item price vs. floor · $0 buyer fee'
+    : 'Grouped by landed price (item + shipping) vs. floor';
+
+  return `
+    <details class="card depth-card" open>
+      <summary class="depth-summary">
+        <span class="section-title">Market Depth</span>
+        <span class="pill pill-muted mono">${qtyText} units · ${totalListings} lst</span>
+      </summary>
+      <div class="depth-list">
+        ${bands
+          .map((band) => {
+            const isEmpty = !band.quantity || band.quantity <= 0;
+            const pct = isEmpty ? 0 : Math.max(6, Math.round((band.quantity / maxBandQty) * 100));
+            const rangeText =
+              band.maxPrice == null
+                ? `${fmtMoney(band.minPrice)}+`
+                : `${fmtMoney(band.minPrice)} – ${fmtMoney(band.maxPrice)}`;
+            const subText =
+              band.listingCount > 0 ? `${rangeText} · ${band.listingCount} lst` : rangeText;
+
+            return `
+              <div class="depth-row${isEmpty ? ' depth-row-empty' : ''}">
+                ${isEmpty ? '' : `<div class="depth-bar" style="width: ${pct}%"></div>`}
+                <div class="depth-main">
+                  <div class="depth-left-stack">
+                    <span class="depth-band-label">${escapeHtml(band.label)}</span>
+                    <span class="depth-sub mono">${subText}</span>
+                  </div>
+                  <div class="depth-right mono">
+                    <span class="depth-qty">${isEmpty ? '0' : `×${band.quantity}`}</span>
+                    <span class="depth-cum">${band.cumulativeQty} cum</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+      <div class="depth-note">${footnote}</div>
+    </details>
+  `;
+}
+
+function renderPricesCard(isFromTcg, tcg, mp, mpDepth, tcgDepth) {
+  if (isFromTcg && !mp) return '';
+  if (!isFromTcg && !tcg) return '';
+
+  const tcgListings = tcgDepth?.listings;
+  const title = isFromTcg ? 'Mana Pool Prices' : 'TCGplayer Prices';
+  const headlinePrice = isFromTcg
+    ? mp.lowPrice
+    : (tcg.lowestPriceWithShipping ?? tcg.lowestPrice);
+  const headlineSub = isFromTcg ? 'Lowest item ($0 buyer fee)' : 'Lowest w/ shipping';
+
+  const marketValue = isFromTcg ? mp.marketPrice : tcg.marketPrice;
+  const medianValue = isFromTcg ? mpDepth?.medianPrice : tcg.medianPrice;
+  const availableQtyText = isFromTcg
+    ? (mp.availableQuantity ?? mpDepth?.totalQuantity ?? '—')
+    : tcgListings
+      ? tcgListings.isPartial
+        ? `${tcgListings.totalQuantity}+`
+        : tcgListings.totalQuantity
+      : '—';
+
+  const listingsText = isFromTcg
+    ? mpDepth
       ? `${mpDepth.totalListings} · ${mpDepth.sellerCount} ${mpDepth.sellerCount === 1 ? 'seller' : 'sellers'}`
-      : null;
-
-    return `
-      <section class="card">
-        <div class="section-header">
-          <span class="section-title">Mana Pool Prices</span>
-        </div>
-        <div class="market-price mono">${fmtMoney(mp.lowPrice)}</div>
-        <div class="market-sub">Lowest item ($0 buyer fee)</div>
-        <div class="kv-list">
-          <div class="kv-row"><span>Market</span><span class="mono">${fmtMoney(mp.marketPrice)}</span></div>
-          <div class="kv-row"><span>Available Qty</span><span class="mono">${mp.availableQuantity ?? '—'}</span></div>
-          ${listingsLabel ? `<div class="kv-row"><span>Listings / Sellers</span><span class="mono">${listingsLabel}</span></div>` : ''}
-          ${mpDepth?.fifthUnitPrice != null ? `<div class="kv-row"><span>5th Unit Price</span><span class="mono">${fmtMoney(mpDepth.fifthUnitPrice)}</span></div>` : ''}
-        </div>
-      </section>
-      ${renderMpDepthCard(mpDepth)}
-    `;
-  }
-
-  if (!tcg) return '';
-  const listingsText =
-    tcg.listings != null && tcg.sellers != null
+      : '—'
+    : tcg.listings != null && tcg.sellers != null
       ? `${tcg.listings} · ${tcg.sellers} ${tcg.sellers === 1 ? 'seller' : 'sellers'}`
       : (tcg.listings ?? '—');
-  const verifiedFloor = tcgDepth?.listings?.verifiedFloor;
-  const fifthUnitPrice = tcgDepth?.listings?.fifthUnitPrice;
+
+  const fifthUnitValue = isFromTcg ? mpDepth?.fifthUnitPrice : tcgListings?.fifthUnitPrice;
 
   return `
     <section class="card">
       <div class="section-header">
-        <span class="section-title">TCGplayer Prices</span>
+        <span class="section-title">${title}</span>
       </div>
-      <div class="market-price mono">${fmtMoney(tcg.lowestPriceWithShipping ?? tcg.lowestPrice)}</div>
-      <div class="market-sub">Lowest w/ shipping</div>
+      <div class="market-price mono">${fmtMoney(headlinePrice)}</div>
+      <div class="market-sub">${headlineSub}</div>
       <div class="kv-list">
-        <div class="kv-row"><span>Lowest Item</span><span class="mono">${fmtMoney(tcg.lowestPrice)}</span></div>
-        <div class="kv-row"><span>Market</span><span class="mono">${fmtMoney(tcg.marketPrice)}</span></div>
-        <div class="kv-row"><span>Median</span><span class="mono">${fmtMoney(tcg.medianPrice)}</span></div>
+        <div class="kv-row"><span>Market</span><span class="mono">${fmtMoney(marketValue)}</span></div>
+        <div class="kv-row"><span>Listed Median</span><span class="mono">${fmtMoney(medianValue)}</span></div>
+        <div class="kv-row"><span>Available Qty</span><span class="mono">${availableQtyText}</span></div>
         <div class="kv-row"><span>Listings / Sellers</span><span class="mono">${listingsText}</span></div>
-        ${verifiedFloor != null ? `<div class="kv-row"><span>Gold/Verified Floor</span><span class="mono">${fmtMoney(verifiedFloor)}</span></div>` : ''}
-        ${fifthUnitPrice != null ? `<div class="kv-row"><span>5th Unit Landed</span><span class="mono">${fmtMoney(fifthUnitPrice)}</span></div>` : ''}
+        <div class="kv-row"><span>5th Unit Price</span><span class="mono">${fmtMoney(fifthUnitValue)}</span></div>
       </div>
     </section>
-    ${renderTcgDepthCard(tcgDepth?.listings)}
-    ${renderTcgSalesCard(tcgDepth?.latestSales)}
   `;
 }
 
@@ -381,6 +350,10 @@ function renderComparison(c) {
     );
   }
 
+  const hasCounterpartData = isFromTcg ? Boolean(mp) : Boolean(tcg);
+  const depth = isFromTcg ? c.manapoolDepth : c.tcgplayerDepth?.listings;
+  const latestSales = isFromTcg ? null : c.tcgplayerDepth?.latestSales;
+
   return `
     <section class="card">
       <div class="product-meta">
@@ -397,7 +370,9 @@ function renderComparison(c) {
 
     ${notices.map((n) => `<div class="notice-box">${n}</div>`).join('')}
 
-    ${renderOtherPortalCard(isFromTcg, tcg, mp, c.manapoolDepth, c.tcgplayerDepth)}
+    ${renderPricesCard(isFromTcg, tcg, mp, c.manapoolDepth, c.tcgplayerDepth)}
+    ${hasCounterpartData ? renderRecentSalesCard(latestSales, isFromTcg) : ''}
+    ${hasCounterpartData ? renderDepthBandsCard(depth, isFromTcg) : ''}
   `;
 }
 
