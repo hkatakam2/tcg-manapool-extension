@@ -18,7 +18,7 @@ A zero-backend Chrome Manifest V3 Side Panel extension for viewing **Magic: The 
   - `https://mp-search-api.tcgplayer.com/v2/product/{id}/details` (summary prices, listings, sellers)
   - `https://mp-search-api.tcgplayer.com/v1/product/{id}/listings` (up to 50 listings grouped into the same `At Low` / `+1–5%` / `+5–10%` / `+10–20%` / `+20%+` landed-price bands, plus 5th-unit price)
   - `https://mpapi.tcgplayer.com/v2/product/{id}/latestsales` (last 5 sales, weighted average, total units sold)
-  All cached 5 minutes in memory. Both views share the same card order: Product → Prices → Recent Sales → Market Depth.
+  All cached 5 minutes in memory. Both sites render the exact same dual-marketplace layout: Product → Prices (TCGplayer & Mana Pool) → Recent Sales → Market Depth (TCGplayer & Mana Pool side by side).
 
 ## Default Fee Formulas
 
