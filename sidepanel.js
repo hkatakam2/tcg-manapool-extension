@@ -40,6 +40,24 @@ function timeAgo(timestamp) {
   return `${diffHr}h ago`;
 }
 
+function formatShortDateAgo(isoString) {
+  if (!isoString) return '—';
+  const ts = Date.parse(isoString);
+  if (Number.isNaN(ts)) return '—';
+  const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
+  if (diffSec < 60) return 'just now';
+  const diffMin = Math.floor(diffSec / 60);
+  if (diffMin < 60) return `${diffMin}m ago`;
+  const diffHr = Math.floor(diffMin / 60);
+  if (diffHr < 24) return `${diffHr}h ago`;
+  const diffDay = Math.floor(diffHr / 24);
+  if (diffDay < 14) return `${diffDay}d ago`;
+  const diffWk = Math.floor(diffDay / 7);
+  if (diffWk < 8) return `${diffWk}w ago`;
+  const diffMo = Math.floor(diffDay / 30);
+  return `${diffMo}mo ago`;
+}
+
 async function getActiveTabUrl() {
   const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
   return tabs?.[0]?.url || '';
@@ -153,9 +171,141 @@ function renderNotSealed(c) {
   `;
 }
 
-function renderOtherPortalCard(isFromTcg, tcg, mp) {
+function renderMpDepthCard(mpDepth) {
+  const rows = mpDepth?.topListings;
+  if (!Array.isArray(rows) || rows.length === 0) return '';
+  const maxQty = Math.max(1, ...rows.map((r) => r.quantity || 0));
+
+  return `
+    <details class="card depth-card" open>
+      <summary class="depth-summary">
+        <span class="section-title">Market Depth</span>
+        <span class="pill pill-muted mono">Top ${rows.length} of ${mpDepth.totalListings}</span>
+      </summary>
+      <div class="depth-list">
+        ${rows
+          .map((row) => {
+            const pct = Math.max(8, Math.round(((row.quantity || 0) / maxQty) * 100));
+            const countryBadge =
+              row.country && row.country !== 'US'
+                ? `<span class="badge-country">${escapeHtml(row.country)}</span>`
+                : '';
+            return `
+              <div class="depth-row">
+                <div class="depth-bar" style="width: ${pct}%"></div>
+                <div class="depth-main">
+                  <div class="depth-left">
+                    <span class="depth-price mono">${fmtMoney(row.price)}</span>
+                    ${countryBadge}
+                  </div>
+                  <div class="depth-right mono">
+                    <span class="depth-qty">×${row.quantity}</span>
+                    <span class="depth-cum">${row.cumulativeQty} cum</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+      <div class="depth-note">Item prices · $0 buyer fee · shipping varies by seller</div>
+    </details>
+  `;
+}
+
+function renderTcgDepthCard(listings) {
+  const rows = listings?.topListings;
+  if (!Array.isArray(rows) || rows.length === 0) return '';
+  const maxQty = Math.max(1, ...rows.map((r) => r.quantity || 0));
+
+  return `
+    <details class="card depth-card" open>
+      <summary class="depth-summary">
+        <span class="section-title">Market Depth</span>
+        <span class="pill pill-muted mono">Top ${rows.length} of ${listings.totalListings}</span>
+      </summary>
+      <div class="depth-list">
+        ${rows
+          .map((row) => {
+            const pct = Math.max(8, Math.round(((row.quantity || 0) / maxQty) * 100));
+            const shipSub =
+              row.shippingPrice > 0
+                ? `${fmtMoney(row.price)} + ${fmtMoney(row.shippingPrice)}`
+                : 'Free ship';
+            const trustTag =
+              row.goldSeller || row.verifiedSeller
+                ? `<span class="badge-trust" title="${row.goldSeller ? 'Gold Seller' : 'Verified Seller'}">★</span>`
+                : '';
+            const directTag = row.directSeller
+              ? `<span class="badge-direct">Direct</span>`
+              : '';
+            return `
+              <div class="depth-row">
+                <div class="depth-bar" style="width: ${pct}%"></div>
+                <div class="depth-main">
+                  <div class="depth-left-stack">
+                    <div class="depth-left">
+                      <span class="depth-price mono">${fmtMoney(row.landedPrice)}</span>
+                      ${trustTag}
+                      ${directTag}
+                    </div>
+                    <span class="depth-sub mono">${shipSub}</span>
+                  </div>
+                  <div class="depth-right mono">
+                    <span class="depth-qty">×${row.quantity}</span>
+                    <span class="depth-cum">${row.cumulativeQty} cum</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </details>
+  `;
+}
+
+function renderTcgSalesCard(latestSales) {
+  const rows = latestSales?.recentSales;
+  if (!Array.isArray(rows) || rows.length === 0) return '';
+
+  return `
+    <details class="card depth-card" open>
+      <summary class="depth-summary">
+        <span class="section-title">Recent Sales</span>
+        <span class="pill pill-muted mono">Avg ${fmtMoney(latestSales.avgLandedPrice)} · ${latestSales.totalUnitsSold} sold</span>
+      </summary>
+      <div class="depth-list">
+        ${rows
+          .map((row) => {
+            const shipSub =
+              row.shippingPrice > 0 ? `+${fmtMoney(row.shippingPrice)} ship` : 'Free ship';
+            return `
+              <div class="sales-row">
+                <div class="depth-left-stack">
+                  <span class="depth-price mono">${fmtMoney(row.landedPrice)}</span>
+                  <span class="depth-sub mono">${shipSub}</span>
+                </div>
+                <div class="depth-right mono">
+                  <span class="depth-qty">×${row.quantity}</span>
+                  <span class="depth-cum">${formatShortDateAgo(row.orderDate)}</span>
+                </div>
+              </div>
+            `;
+          })
+          .join('')}
+      </div>
+    </details>
+  `;
+}
+
+function renderOtherPortalCard(isFromTcg, tcg, mp, mpDepth, tcgDepth) {
   if (isFromTcg) {
     if (!mp) return '';
+    const listingsLabel = mpDepth
+      ? `${mpDepth.totalListings} · ${mpDepth.sellerCount} ${mpDepth.sellerCount === 1 ? 'seller' : 'sellers'}`
+      : null;
+
     return `
       <section class="card">
         <div class="section-header">
@@ -166,12 +316,22 @@ function renderOtherPortalCard(isFromTcg, tcg, mp) {
         <div class="kv-list">
           <div class="kv-row"><span>Market</span><span class="mono">${fmtMoney(mp.marketPrice)}</span></div>
           <div class="kv-row"><span>Available Qty</span><span class="mono">${mp.availableQuantity ?? '—'}</span></div>
+          ${listingsLabel ? `<div class="kv-row"><span>Listings / Sellers</span><span class="mono">${listingsLabel}</span></div>` : ''}
+          ${mpDepth?.fifthUnitPrice != null ? `<div class="kv-row"><span>5th Unit Price</span><span class="mono">${fmtMoney(mpDepth.fifthUnitPrice)}</span></div>` : ''}
         </div>
       </section>
+      ${renderMpDepthCard(mpDepth)}
     `;
   }
 
   if (!tcg) return '';
+  const listingsText =
+    tcg.listings != null && tcg.sellers != null
+      ? `${tcg.listings} · ${tcg.sellers} ${tcg.sellers === 1 ? 'seller' : 'sellers'}`
+      : (tcg.listings ?? '—');
+  const verifiedFloor = tcgDepth?.listings?.verifiedFloor;
+  const fifthUnitPrice = tcgDepth?.listings?.fifthUnitPrice;
+
   return `
     <section class="card">
       <div class="section-header">
@@ -183,9 +343,13 @@ function renderOtherPortalCard(isFromTcg, tcg, mp) {
         <div class="kv-row"><span>Lowest Item</span><span class="mono">${fmtMoney(tcg.lowestPrice)}</span></div>
         <div class="kv-row"><span>Market</span><span class="mono">${fmtMoney(tcg.marketPrice)}</span></div>
         <div class="kv-row"><span>Median</span><span class="mono">${fmtMoney(tcg.medianPrice)}</span></div>
-        <div class="kv-row"><span>Listings</span><span class="mono">${tcg.listings ?? '—'}</span></div>
+        <div class="kv-row"><span>Listings / Sellers</span><span class="mono">${listingsText}</span></div>
+        ${verifiedFloor != null ? `<div class="kv-row"><span>Gold/Verified Floor</span><span class="mono">${fmtMoney(verifiedFloor)}</span></div>` : ''}
+        ${fifthUnitPrice != null ? `<div class="kv-row"><span>5th Unit Landed</span><span class="mono">${fmtMoney(fifthUnitPrice)}</span></div>` : ''}
       </div>
     </section>
+    ${renderTcgDepthCard(tcgDepth?.listings)}
+    ${renderTcgSalesCard(tcgDepth?.latestSales)}
   `;
 }
 
@@ -233,7 +397,7 @@ function renderComparison(c) {
 
     ${notices.map((n) => `<div class="notice-box">${n}</div>`).join('')}
 
-    ${renderOtherPortalCard(isFromTcg, tcg, mp)}
+    ${renderOtherPortalCard(isFromTcg, tcg, mp, c.manapoolDepth, c.tcgplayerDepth)}
   `;
 }
 

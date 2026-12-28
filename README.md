@@ -13,7 +13,12 @@ A zero-backend Chrome Manifest V3 Side Panel extension for viewing **Magic: The 
 ## How It Works (Zero API Keys, Zero Backend)
 
 - **Mana Pool Sealed Export**: Fetches the public CDN snapshot from `https://manapool.com/api/v1/prices/sealed` (~2,200+ English sealed products) and caches it in `chrome.storage.local` for 10 minutes with `ETag` (`If-None-Match` / `304 Not Modified`) support. Builds instant in-memory bidirectional maps: `tcgplayer_product_id ↔ manapool_slug`.
-- **TCGplayer Product Details**: Fetches `https://mp-search-api.tcgplayer.com/v2/product/{id}/details` (cached 5 minutes in memory) for lowest price, lowest w/ shipping, market price, median price, and listing count.
+- **Mana Pool Market Depth**: Fetches `https://manapool.com/sealed/{slug}/__data.json` (cached 5 minutes in memory) for live top 5 order-book listings, seller count, and 5th-unit price.
+- **TCGplayer Product Details, Depth & Recent Sales**: Fetches:
+  - `https://mp-search-api.tcgplayer.com/v2/product/{id}/details` (summary prices, listings, sellers)
+  - `https://mp-search-api.tcgplayer.com/v1/product/{id}/listings` (top 5 landed listings, Gold/Verified floor, 5th-unit landed price)
+  - `https://mpapi.tcgplayer.com/v2/product/{id}/latestsales` (last 5 sales, weighted average, total units sold)
+  All cached 5 minutes in memory.
 
 ## Default Fee Formulas
 
@@ -27,5 +32,5 @@ A zero-backend Chrome Manifest V3 Side Panel extension for viewing **Magic: The 
 ## Run Unit Tests
 
 ```bash
-node --test tests/fees.test.mjs
+node --test tests/fees.test.mjs tests/depth.test.mjs
 ```

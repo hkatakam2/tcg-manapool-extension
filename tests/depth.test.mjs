@@ -1,0 +1,227 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  unflattenSvelteKitData,
+  parseManaPoolDepthPayload,
+  normalizeTcgplayerListings,
+  normalizeTcgplayerLatestSales,
+} from '../lib/depth.js';
+
+test('unflattenSvelteKitData resolves nested objects, arrays, Date, Promise, and sentinels', () => {
+  const data = [
+    { name: 1, releaseDate: 2, pending: 3, missing: -1, items: 4 },
+    'AFR Collector Booster Pack',
+    ['Date', '2021-07-23T00:00:00.000Z'],
+    ['Promise', 5],
+    [6, 7],
+    'ignored',
+    'a',
+    'b',
+  ];
+
+  const result = unflattenSvelteKitData(data);
+  assert.equal(result.name, 'AFR Collector Booster Pack');
+  assert.equal(result.releaseDate, '2021-07-23T00:00:00.000Z');
+  assert.equal(result.pending, null);
+  assert.equal(result.missing, null);
+  assert.deepEqual(result.items, ['a', 'b']);
+});
+
+test('unflattenSvelteKitData handles circular references and invalid input', () => {
+  assert.equal(unflattenSvelteKitData(null), null);
+  assert.equal(unflattenSvelteKitData([]), null);
+
+  const cyclic = [{ self: 0, label: 1 }, 'root'];
+  const out = unflattenSvelteKitData(cyclic);
+  assert.equal(out.label, 'root');
+  assert.equal(out.self, out);
+});
+
+test('parseManaPoolDepthPayload parses NDJSON SvelteKit stream, filters EN, sorts, and computes depth', () => {
+  const line0 = JSON.stringify({
+    type: 'data',
+    nodes: [
+      { type: 'data', data: [{ session: -1 }] },
+      null,
+      {
+        type: 'data',
+        data: [
+          { listings: 1 },
+          [2, 5, 8, 11, 14, 17, 20],
+          // listing 0: EN $40.00 x 3, seller A
+          { priceCents: 3, quantityAvailable: 4, sellerId: 21, country: 22, product: 23 },
+          4000,
+          3,
+          // listing 1: JP $35.00 x 2 (should be filtered out because EN exists)
+          { priceCents: 6, quantityAvailable: 7, sellerId: 24, country: 25, product: 26 },
+          3500,
+          2,
+          // listing 2: EN $39.98 x 2, seller A (same seller as listing 0)
+          { priceCents: 9, quantityAvailable: 10, sellerId: 21, country: 22, product: 23 },
+          3998,
+          2,
+          // listing 3: EN $41.50 x 1, seller B
+          { priceCents: 12, quantityAvailable: 13, sellerId: 27, country: 28, product: 23 },
+          4150,
+          1,
+          // listing 4: EN $42.00 x 4, seller C
+          { priceCents: 15, quantityAvailable: 16, sellerId: 29, country: 22, product: 23 },
+          4200,
+          4,
+          // listing 5: EN $43.00 x 2, seller D
+          { priceCents: 18, quantityAvailable: 19, sellerId: 30, country: 22, product: 23 },
+          4300,
+          2,
+          // listing 6: EN $44.00 x 1, seller E (beyond top 5)
+          { priceCents: 31, quantityAvailable: 32, sellerId: 33, country: 22, product: 23 },
+          'seller-a',
+          'US',
+          { languageId: 34 },
+          'seller-jp',
+          'JP',
+          { languageId: 35 },
+          'seller-b',
+          'CA',
+          'seller-c',
+          'seller-d',
+          4400,
+          1,
+          'seller-e',
+          'EN',
+          'JP',
+        ],
+      },
+    ],
+  });
+  const line1 = JSON.stringify({ type: 'chunk', id: 1, data: [['Map']] });
+
+  const parsed = parseManaPoolDepthPayload(`${line0}\n${line1}\n`);
+  assert.ok(parsed);
+  assert.equal(parsed.totalListings, 6);
+  assert.equal(parsed.sellerCount, 5); // seller-a appears twice
+  assert.equal(parsed.totalQuantity, 13);
+  assert.equal(parsed.lowPrice, 39.98);
+  assert.equal(parsed.fifthUnitPrice, 40); // qty 2 at 39.98 + qty 3 at 40.00 => 5
+  assert.equal(parsed.topListings.length, 5);
+  assert.equal(parsed.topListings[0].price, 39.98);
+  assert.equal(parsed.topListings[0].cumulativeQty, 2);
+  assert.equal(parsed.topListings[1].price, 40);
+  assert.equal(parsed.topListings[1].cumulativeQty, 5);
+  assert.equal(parsed.topListings[2].country, 'CA');
+});
+
+test('parseManaPoolDepthPayload falls back to all listings when no EN listings exist and handles bad input', () => {
+  assert.equal(parseManaPoolDepthPayload(''), null);
+  assert.equal(parseManaPoolDepthPayload('not-json'), null);
+  assert.equal(parseManaPoolDepthPayload(JSON.stringify({ type: 'data', nodes: [] })), null);
+
+  const jpOnly = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [
+          { listings: 1 },
+          [2],
+          { priceCents: 3, quantityAvailable: 4, sellerId: 5, country: 6, product: 7 },
+          5500,
+          2,
+          's1',
+          'JP',
+          { languageId: 8 },
+          'JP',
+        ],
+      },
+    ],
+  });
+  const parsed = parseManaPoolDepthPayload(jpOnly);
+  assert.ok(parsed);
+  assert.equal(parsed.totalListings, 1);
+  assert.equal(parsed.lowPrice, 55);
+  assert.equal(parsed.fifthUnitPrice, null);
+});
+
+test('normalizeTcgplayerListings sorts by landed price, computes verifiedFloor and fifthUnitPrice', () => {
+  const raw = {
+    results: [
+      {
+        totalResults: 13,
+        results: [
+          {
+            price: 40,
+            shippingPrice: 3.99,
+            quantity: 3,
+            sellerName: 'Shop C',
+            sellerRating: 99.9,
+            goldSeller: true,
+            verifiedSeller: false,
+            directSeller: false,
+          },
+          {
+            price: 41.95,
+            shippingPrice: 1.0,
+            quantity: 2,
+            sellerName: 'Shop B',
+            sellerRating: 100,
+            goldSeller: false,
+            verifiedSeller: false,
+            directSeller: false,
+          },
+          {
+            price: 42.93,
+            shippingPrice: 0,
+            quantity: 1,
+            sellerName: 'Shop A',
+            sellerRating: 100,
+            goldSeller: true,
+            verifiedSeller: true,
+            directSeller: true,
+          },
+        ],
+      },
+    ],
+  };
+
+  const out = normalizeTcgplayerListings(raw);
+  assert.ok(out);
+  assert.equal(out.totalListings, 13);
+  assert.equal(out.topDepthQty, 6);
+  assert.equal(out.topListings[0].landedPrice, 42.93);
+  assert.equal(out.topListings[0].cumulativeQty, 1);
+  assert.equal(out.topListings[1].landedPrice, 42.95);
+  assert.equal(out.topListings[1].cumulativeQty, 3);
+  assert.equal(out.topListings[2].landedPrice, 43.99);
+  assert.equal(out.topListings[2].cumulativeQty, 6);
+  assert.equal(out.verifiedFloor, 42.93);
+  assert.equal(out.fifthUnitPrice, 43.99);
+
+  assert.equal(normalizeTcgplayerListings(null), null);
+  assert.equal(normalizeTcgplayerListings({ results: [{ results: [] }] }), null);
+});
+
+test('normalizeTcgplayerLatestSales computes weighted average, min/max, and caps recentSales at 5', () => {
+  const raw = {
+    data: [
+      { purchasePrice: 42.93, shippingPrice: 0, quantity: 2, orderDate: '2026-12-28T18:55:36Z' },
+      { purchasePrice: 40.0, shippingPrice: 3.99, quantity: 1, orderDate: '2026-12-27T17:00:00Z' },
+      { purchasePrice: 41.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-26T17:00:00Z' },
+      { purchasePrice: 42.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-25T17:00:00Z' },
+      { purchasePrice: 43.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-24T17:00:00Z' },
+      { purchasePrice: 44.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-23T17:00:00Z' },
+    ],
+  };
+
+  const out = normalizeTcgplayerLatestSales(raw);
+  assert.ok(out);
+  assert.equal(out.count, 6);
+  assert.equal(out.totalUnitsSold, 7);
+  assert.equal(out.lastSalePrice, 42.93);
+  assert.equal(out.minLandedPrice, 41);
+  assert.equal(out.maxLandedPrice, 44);
+  // (42.93*2 + 43.99 + 41 + 42 + 43 + 44) / 7 = 299.85 / 7 = 42.8357 -> 42.84
+  assert.equal(out.avgLandedPrice, 42.84);
+  assert.equal(out.recentSales.length, 5);
+
+  assert.equal(normalizeTcgplayerLatestSales({ data: [] }), null);
+  assert.equal(normalizeTcgplayerLatestSales(null), null);
+});
