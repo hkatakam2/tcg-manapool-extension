@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "TCG ↔ Mana Pool Sealed Companion",
   "version": "0.1.0",
-  "description": "Compare MTG sealed product prices, seller net payouts, and arbitrage spreads between TCGplayer and Mana Pool in a browser side panel.",
+  "description": "View MTG sealed product prices on the other marketplace (TCGplayer ↔ Mana Pool) in a browser side panel.",
   "permissions": ["sidePanel", "tabs", "storage"],
   "host_permissions": [
     "https://manapool.com/*",

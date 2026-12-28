@@ -1,6 +1,6 @@
 # TCG ↔ Mana Pool Sealed Companion
 
-A zero-backend Chrome Manifest V3 Side Panel extension for comparing **Magic: The Gathering sealed product** prices, seller net payouts, and arbitrage spreads between **TCGplayer** and **Mana Pool**.
+A zero-backend Chrome Manifest V3 Side Panel extension for viewing **Magic: The Gathering sealed product** prices on the other marketplace (**TCGplayer ↔ Mana Pool**).
 
 ## Load in Chrome (Unpacked)
 
