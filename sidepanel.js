@@ -179,13 +179,9 @@ function fmtCompactRange(minPrice, maxPrice) {
   return `$${minPrice.toFixed(2)}–${maxPrice.toFixed(2)}`;
 }
 
-function renderRecentSalesColumn(title, hasSales, metaText, rowsHtml) {
+function renderRecentSalesColumn(extraClass, hasSales, rowsHtml) {
   return `
-    <div class="sales-col">
-      <div class="sales-col-header">
-        <span class="price-col-label">${escapeHtml(title)}</span>
-        <span class="sales-col-meta mono">${escapeHtml(metaText)}</span>
-      </div>
+    <div class="sales-col${extraClass ? ` ${extraClass}` : ''}">
       ${
         hasSales
           ? `<div class="sales-col-subhead">
@@ -249,46 +245,38 @@ function renderRecentSalesCard(tcgSales, mpSales) {
 
   const summaryTcg = hasTcg ? fmtMoney(tcgSales.avgLandedPrice) : '—';
   const summaryMp = hasMp ? fmtMoney(mpSales.avgPrice) : '—';
-  const tcgMeta = hasTcg
-    ? `Avg ${fmtMoney(tcgSales.avgLandedPrice)} · ${tcgSales.totalUnitsSold} sold`
-    : 'No recent sales';
-  const mpMeta = hasMp
-    ? `Avg ${fmtMoney(mpSales.avgPrice)} · ${mpSales.totalUnitsSold} sold`
-    : 'No recent sales';
+  const tcgUnits = hasTcg ? (tcgSales.totalUnitsSold ?? 0) : 0;
+  const mpUnits = hasMp ? (mpSales.totalUnitsSold ?? 0) : 0;
 
   return `
     <details class="card depth-card" open>
       <summary class="depth-summary">
         <span class="section-title">Recent Sales</span>
-        <span class="pill pill-muted mono">TCG ${summaryTcg} · MP ${summaryMp}</span>
+        <span class="pill pill-muted mono">Avg ${summaryTcg} (${tcgUnits}) · ${summaryMp} (${mpUnits})</span>
       </summary>
-      <div class="sales-compare-grid">
-        ${renderRecentSalesColumn('TCGplayer', hasTcg, tcgMeta, tcgRowsHtml)}
-        ${renderRecentSalesColumn('Mana Pool', hasMp, mpMeta, mpRowsHtml)}
+      <div class="sales-split">
+        ${renderRecentSalesColumn('col-divider', hasTcg, tcgRowsHtml)}
+        ${renderRecentSalesColumn('', hasMp, mpRowsHtml)}
       </div>
       <div class="depth-note">TCG: w/ ship · MP: item only</div>
     </details>
   `;
 }
 
-function renderDepthCell(band, maxQty) {
+function renderDepthCell(band, maxQty, extraClass = '') {
+  const classes = `depth-cell${extraClass ? ` ${extraClass}` : ''}`;
   if (!band) {
-    return `<div class="depth-cell depth-cell-empty"><span class="depth-sub mono">—</span></div>`;
+    return `<div class="${classes} depth-cell-empty"><span class="depth-sub mono">—</span></div>`;
   }
   const isEmpty = !band.quantity || band.quantity <= 0;
   const pct = isEmpty ? 0 : Math.max(8, Math.round((band.quantity / maxQty) * 100));
   const rangeText = fmtCompactRange(band.minPrice, band.maxPrice);
 
   return `
-    <div class="depth-cell${isEmpty ? ' depth-cell-empty' : ''}">
+    <div class="${classes}${isEmpty ? ' depth-cell-empty' : ''}">
       ${isEmpty ? '' : `<div class="depth-bar" style="width: ${pct}%"></div>`}
-      <div class="depth-cell-content">
-        <div class="depth-cell-top mono">
-          <span class="depth-qty">${isEmpty ? '0' : band.quantity}</span>
-          <span class="depth-cum-sm">${band.cumulativeQty}c</span>
-        </div>
-        <div class="depth-sub mono">${rangeText}</div>
-      </div>
+      <span class="depth-qty mono"><strong>${isEmpty ? '0' : band.quantity}</strong> <span class="depth-cum-sm">(${band.cumulativeQty})</span></span>
+      <span class="depth-sub mono" title="${escapeHtml(rangeText)}">${rangeText}</span>
     </div>
   `;
 }
@@ -317,7 +305,7 @@ function renderDualDepthCard(tcgListings, mpDepth) {
       <div class="depth-compare-table">
         <div class="depth-compare-header">
           <span>Band</span>
-          <span>TCGplayer</span>
+          <span class="col-divider">TCGplayer</span>
           <span>Mana Pool</span>
         </div>
         ${bandLabels
@@ -328,14 +316,14 @@ function renderDualDepthCard(tcgListings, mpDepth) {
             return `
               <div class="depth-compare-row">
                 <div class="depth-band-col">${escapeHtml(label)}</div>
-                ${renderDepthCell(tcgBand, maxTcgQty)}
+                ${renderDepthCell(tcgBand, maxTcgQty, 'col-divider')}
                 ${renderDepthCell(mpBand, maxMpQty)}
               </div>
             `;
           })
           .join('')}
       </div>
-      <div class="depth-note">TCG: w/ ship · MP: item only · c = cumulative</div>
+      <div class="depth-note">TCG: w/ ship · MP: item only · (n) = cumulative</div>
     </details>
   `;
 }
@@ -359,42 +347,33 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   const mpQtyText = mp?.availableQuantity ?? mpDepth?.totalQuantity ?? '—';
 
   return `
-    <section class="card">
-      <div class="section-header">
-        <span class="section-title">Prices</span>
+    <section class="card prices-card">
+      <div class="prices-split">
+        <div class="price-col col-divider">
+          <div class="price-col-head">
+            <span class="price-col-label">TCGplayer</span>
+            <span class="price-basis">Base</span>
+          </div>
+          <div class="price-main mono">${fmtMoney(tcgLowestBase)}</div>
+          <div class="price-sub mono" title="Lowest total price including shipping">Total <strong>${fmtMoney(tcgLowestTotal)}</strong></div>
+        </div>
+        <div class="price-col">
+          <div class="price-col-head">
+            <span class="price-col-label">Mana Pool</span>
+            <span class="price-basis">Base</span>
+          </div>
+          <div class="price-main mono">${fmtMoney(mp?.lowPrice)}</div>
+          <div class="price-sub" title="Mana Pool listing data is item price only; shipping is calculated at checkout">Total: +ship</div>
+        </div>
       </div>
-      <div class="price-compare-grid">
-        <div class="price-headline-box">
-          <div class="price-col-label">TCGplayer</div>
-          <div class="market-price mono">${fmtMoney(tcgLowestTotal)}</div>
-          <div class="market-sub">Lowest w/ ship</div>
+      <div class="prices-meta-split">
+        <div class="prices-meta-col col-divider">
+          <span>Mkt <strong class="mono">${fmtMoney(tcg?.marketPrice)}</strong></span>
+          <span>Qty <strong class="mono">${tcgQtyText}</strong></span>
         </div>
-        <div class="price-headline-box">
-          <div class="price-col-label">Mana Pool</div>
-          <div class="market-price mono">${fmtMoney(mp?.lowPrice)}</div>
-          <div class="market-sub">Lowest item only</div>
-        </div>
-      </div>
-      <div class="compare-table">
-        <div class="compare-row compare-header">
-          <span>Metric</span>
-          <span>TCGplayer</span>
-          <span>Mana Pool</span>
-        </div>
-        <div class="compare-row">
-          <span>Lowest Item</span>
-          <span class="mono">${fmtMoney(tcgLowestBase)}</span>
-          <span class="mono">${fmtMoney(mp?.lowPrice)}</span>
-        </div>
-        <div class="compare-row">
-          <span>Market</span>
-          <span class="mono">${fmtMoney(tcg?.marketPrice)}</span>
-          <span class="mono">${fmtMoney(mp?.marketPrice)}</span>
-        </div>
-        <div class="compare-row">
-          <span>Available Qty</span>
-          <span class="mono">${tcgQtyText}</span>
-          <span class="mono">${mpQtyText}</span>
+        <div class="prices-meta-col">
+          <span>Mkt <strong class="mono">${fmtMoney(mp?.marketPrice)}</strong></span>
+          <span>Qty <strong class="mono">${mpQtyText}</strong></span>
         </div>
       </div>
     </section>
@@ -415,6 +394,14 @@ function renderComparison(c) {
     : tcg?.url
       ? 'Open on TCGplayer ↗'
       : 'Search on TCGplayer ↗';
+  const counterpartShortLabel = isFromTcg
+    ? mp?.url
+      ? 'MP ↗'
+      : 'Search MP ↗'
+    : tcg?.url
+      ? 'TCG ↗'
+      : 'Search TCG ↗';
+  const productTitle = c.productName || c.slug || 'Sealed Product';
 
   const notices = [];
   if (c.status === 'mp_missing') {
@@ -430,15 +417,14 @@ function renderComparison(c) {
   }
 
   return `
-    <section class="card">
-      <div class="product-meta">
-        ${c.setCode ? `<span class="pill pill-muted mono">${escapeHtml(c.setCode)}</span>` : ''}
-        <span class="pill pill-muted">Sealed · EN</span>
+    <section class="card product-bar">
+      <div class="product-bar-main">
+        ${c.setCode ? `<span class="pill pill-muted mono product-set">${escapeHtml(c.setCode)}</span>` : ''}
+        <h1 class="product-title" title="${escapeHtml(productTitle)}">${escapeHtml(productTitle)}</h1>
       </div>
-      <h1 class="product-title">${escapeHtml(c.productName || c.slug || 'Sealed Product')}</h1>
       ${
         counterpartUrl
-          ? `<a class="btn-primary" href="${escapeHtml(counterpartUrl)}" target="_blank" rel="noopener noreferrer">${counterpartLabel}</a>`
+          ? `<a class="btn-compact" href="${escapeHtml(counterpartUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(counterpartLabel)}">${counterpartShortLabel}</a>`
           : ''
       }
     </section>
