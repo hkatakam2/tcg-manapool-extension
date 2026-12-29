@@ -230,7 +230,7 @@ async function fetchManaPoolDepth(slug, forceRefresh = false) {
 }
 
 async function fetchTcgplayerDepth(productId, forceRefresh = false) {
-  if (!productId) return { listings: null, latestSales: null };
+  if (!productId) return { listings: null, listingsLoaded: false, latestSales: null };
   const cached = tcgDepthCache.get(productId);
   if (cached && !forceRefresh && Date.now() - cached.fetchedAt < DEPTH_CACHE_TTL_MS) {
     return cached.data;
@@ -245,15 +245,15 @@ async function fetchTcgplayerDepth(productId, forceRefresh = false) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        filters: { term: { sellerStatus: 'Live', channelId: 0 } },
+        filters: { term: { sellerStatus: 'Live', channelId: 0, listingType: 'standard' } },
         from: 0,
         size: 50,
         sort: { field: 'price+shipping', order: 'asc' },
       }),
     }
   ).then(async (res) => {
-    if (!res.ok) return null;
-    return normalizeTcgplayerListings(await res.json());
+    if (!res.ok) return { loaded: false, data: null };
+    return { loaded: true, data: normalizeTcgplayerListings(await res.json()) };
   });
 
   const salesPromise = fetch(
@@ -265,7 +265,7 @@ async function fetchTcgplayerDepth(productId, forceRefresh = false) {
         'Content-Type': 'application/json',
       },
       body: JSON.stringify({
-        listingType: 'All',
+        listingType: 'ListingWithoutPhotos',
         offset: 0,
         limit: 10,
       }),
@@ -276,11 +276,13 @@ async function fetchTcgplayerDepth(productId, forceRefresh = false) {
   });
 
   const [listingsRes, salesRes] = await Promise.allSettled([listingsPromise, salesPromise]);
-  const listings = listingsRes.status === 'fulfilled' ? listingsRes.value : null;
+  const listingsPayload = listingsRes.status === 'fulfilled' ? listingsRes.value : null;
+  const listingsLoaded = Boolean(listingsPayload?.loaded);
+  const listings = listingsPayload?.data ?? null;
   const latestSales = salesRes.status === 'fulfilled' ? salesRes.value : null;
-  const data = { listings, latestSales };
+  const data = { listings, listingsLoaded, latestSales };
 
-  if (listings || latestSales) {
+  if (listingsLoaded || latestSales) {
     tcgDepthCache.set(productId, { fetchedAt: Date.now(), data });
   }
 

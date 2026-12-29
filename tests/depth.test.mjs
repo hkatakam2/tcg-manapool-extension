@@ -201,6 +201,8 @@ test('normalizeTcgplayerListings sorts by landed price, computes verifiedFloor a
   assert.equal(out.totalQuantity, 6);
   assert.equal(out.isPartial, true);
   assert.equal(out.lowPrice, 42.93);
+  assert.equal(out.lowestBasePrice, 40);
+  assert.equal(out.lowestTotalPrice, 42.93);
   assert.equal(out.bands.length, 5);
   assert.equal(out.bands[0].quantity, 3); // 42.93 x1 + 42.95 x2 <= 43.36
   assert.equal(out.bands[1].quantity, 3); // 43.99 x3 in (43.37..45.08)
@@ -267,4 +269,135 @@ test('normalizeTcgplayerLatestSales computes weighted average, min/max, and caps
 
   assert.equal(normalizeTcgplayerLatestSales({ data: [] }), null);
   assert.equal(normalizeTcgplayerLatestSales(null), null);
+});
+
+test('normalizeTcgplayerListings excludes custom/photo listings and returns null when all are photos', () => {
+  const mixed = {
+    results: [
+      {
+        totalResults: 5,
+        results: [
+          {
+            price: 31.99,
+            shippingPrice: 0,
+            quantity: 1,
+            listingType: 'custom',
+            customData: { images: [] },
+          },
+          {
+            price: 34.5,
+            shippingPrice: 4.99,
+            quantity: 1,
+            listingType: 'standard',
+            customData: { images: ['https://tcgplayer-cdn.tcgplayer.com/photo.jpg'] },
+          },
+          {
+            price: 40.0,
+            shippingPrice: 3.99,
+            quantity: 3,
+            listingType: 'standard',
+            customData: { images: [] },
+          },
+          {
+            price: 42.93,
+            shippingPrice: 0,
+            quantity: 1,
+            listingType: 'standard',
+            customData: { images: [] },
+          },
+        ],
+      },
+    ],
+  };
+
+  const out = normalizeTcgplayerListings(mixed);
+  assert.ok(out);
+  assert.equal(out.totalListings, 3); // 5 - 2 dropped photo listings
+  assert.equal(out.fetchedListings, 2);
+  assert.equal(out.totalQuantity, 4);
+  assert.equal(out.lowPrice, 42.93);
+  assert.equal(out.lowestTotalPrice, 42.93);
+  assert.equal(out.lowestBasePrice, 40);
+  assert.equal(out.topListings.length, 2);
+  assert.equal(out.bands[0].minPrice, 42.93);
+
+  const allPhotos = {
+    results: [
+      {
+        totalResults: 2,
+        results: [
+          { price: 31.99, shippingPrice: 0, quantity: 1, listingType: 'custom' },
+          {
+            price: 34.5,
+            shippingPrice: 0,
+            quantity: 1,
+            customData: { images: ['https://tcgplayer-cdn.tcgplayer.com/photo.jpg'] },
+          },
+        ],
+      },
+    ],
+  };
+  assert.equal(normalizeTcgplayerListings(allPhotos), null);
+});
+
+test('normalizeTcgplayerLatestSales excludes photo sales and returns null when all are photos', () => {
+  const mixed = {
+    data: [
+      {
+        purchasePrice: 33.0,
+        shippingPrice: 0,
+        quantity: 1,
+        listingType: 'ListingWithPhotos',
+        customListingId: '0',
+        orderDate: '2026-12-28T19:00:00Z',
+      },
+      {
+        purchasePrice: 35.0,
+        shippingPrice: 2.0,
+        quantity: 1,
+        listingType: 'ListingWithoutPhotos',
+        customListingId: 'eMldzzp2CHM1',
+        orderDate: '2026-12-28T18:00:00Z',
+      },
+      {
+        purchasePrice: 42.0,
+        shippingPrice: 0,
+        quantity: 2,
+        listingType: 'ListingWithoutPhotos',
+        customListingId: '0',
+        orderDate: '2026-12-27T18:00:00Z',
+      },
+      {
+        purchasePrice: 40.0,
+        shippingPrice: 4.0,
+        quantity: 1,
+        listingType: 'ListingWithoutPhotos',
+        customListingId: '0',
+        orderDate: '2026-12-26T18:00:00Z',
+      },
+    ],
+  };
+
+  const out = normalizeTcgplayerLatestSales(mixed);
+  assert.ok(out);
+  assert.equal(out.count, 2);
+  assert.equal(out.totalUnitsSold, 3);
+  assert.equal(out.minLandedPrice, 42);
+  assert.equal(out.maxLandedPrice, 44);
+  // (42*2 + 44) / 3 = 128 / 3 = 42.6667 -> 42.67
+  assert.equal(out.avgLandedPrice, 42.67);
+
+  const allPhotos = {
+    data: [
+      {
+        purchasePrice: 33.0,
+        shippingPrice: 0,
+        quantity: 1,
+        listingType: 'ListingWithPhotos',
+        customListingId: 'abc123',
+        orderDate: '2026-12-28T19:00:00Z',
+      },
+    ],
+  };
+  assert.equal(normalizeTcgplayerLatestSales(allPhotos), null);
 });

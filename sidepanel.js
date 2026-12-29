@@ -297,11 +297,20 @@ function renderDualDepthCard(tcgListings, mpDepth) {
 
 function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   const tcgListings = tcgDepth?.listings;
+  const hasLoadedTcgListings = Boolean(tcgDepth?.listingsLoaded);
+  const tcgLowestTotal = hasLoadedTcgListings
+    ? (tcgListings?.lowestTotalPrice ?? null)
+    : (tcg?.lowestPriceWithShipping ?? tcg?.lowestPrice ?? null);
+  const tcgLowestBase = hasLoadedTcgListings
+    ? (tcgListings?.lowestBasePrice ?? null)
+    : (tcg?.lowestPrice ?? null);
   const tcgQtyText = tcgListings
     ? tcgListings.isPartial
       ? `${tcgListings.totalQuantity}+`
       : tcgListings.totalQuantity
-    : '—';
+    : hasLoadedTcgListings
+      ? '0'
+      : '—';
   const mpQtyText = mp?.availableQuantity ?? mpDepth?.totalQuantity ?? '—';
 
   const tcgListingsText =
@@ -320,7 +329,7 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
       <div class="price-compare-grid">
         <div class="price-headline-box">
           <div class="price-col-label">TCGplayer</div>
-          <div class="market-price mono">${fmtMoney(tcg?.lowestPriceWithShipping ?? tcg?.lowestPrice)}</div>
+          <div class="market-price mono">${fmtMoney(tcgLowestTotal)}</div>
           <div class="market-sub">Lowest w/ ship</div>
         </div>
         <div class="price-headline-box">
@@ -337,7 +346,7 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
         </div>
         <div class="compare-row">
           <span>Lowest Item</span>
-          <span class="mono">${fmtMoney(tcg?.lowestPrice)}</span>
+          <span class="mono">${fmtMoney(tcgLowestBase)}</span>
           <span class="mono">${fmtMoney(mp?.lowPrice)}</span>
         </div>
         <div class="compare-row">
