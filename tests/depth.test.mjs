@@ -337,7 +337,7 @@ test('buildDepthBands groups sorted listings into exact percentage bands with em
   assert.equal(bands[4].maxPrice, null);
 });
 
-test('normalizeTcgplayerLatestSales computes weighted average, min/max, and caps recentSales at 5', () => {
+test('normalizeTcgplayerLatestSales caps recentSales and stats window at 10', () => {
   const raw = {
     data: [
       { purchasePrice: 42.93, shippingPrice: 0, quantity: 2, orderDate: '2026-12-28T18:55:36Z' },
@@ -346,19 +346,26 @@ test('normalizeTcgplayerLatestSales computes weighted average, min/max, and caps
       { purchasePrice: 42.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-25T17:00:00Z' },
       { purchasePrice: 43.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-24T17:00:00Z' },
       { purchasePrice: 44.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-23T17:00:00Z' },
+      { purchasePrice: 45.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-22T17:00:00Z' },
+      { purchasePrice: 46.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-21T17:00:00Z' },
+      { purchasePrice: 47.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-20T17:00:00Z' },
+      { purchasePrice: 48.0, shippingPrice: 0, quantity: 1, orderDate: '2026-12-19T17:00:00Z' },
+      // Outliers beyond the 10-row cap must not affect summary stats
+      { purchasePrice: 99.0, shippingPrice: 0, quantity: 5, orderDate: '2026-12-18T17:00:00Z' },
+      { purchasePrice: 10.0, shippingPrice: 0, quantity: 5, orderDate: '2026-12-17T17:00:00Z' },
     ],
   };
 
   const out = normalizeTcgplayerLatestSales(raw);
   assert.ok(out);
-  assert.equal(out.count, 6);
-  assert.equal(out.totalUnitsSold, 7);
+  assert.equal(out.count, 10);
+  assert.equal(out.totalUnitsSold, 11);
   assert.equal(out.lastSalePrice, 42.93);
   assert.equal(out.minLandedPrice, 41);
-  assert.equal(out.maxLandedPrice, 44);
-  // (42.93*2 + 43.99 + 41 + 42 + 43 + 44) / 7 = 299.85 / 7 = 42.8357 -> 42.84
-  assert.equal(out.avgLandedPrice, 42.84);
-  assert.equal(out.recentSales.length, 5);
+  assert.equal(out.maxLandedPrice, 48);
+  // (42.93*2 + 43.99 + 41 + 42 + 43 + 44 + 45 + 46 + 47 + 48) / 11 = 485.85 / 11 = 44.1682 -> 44.17
+  assert.equal(out.avgLandedPrice, 44.17);
+  assert.equal(out.recentSales.length, 10);
 
   assert.equal(normalizeTcgplayerLatestSales({ data: [] }), null);
   assert.equal(normalizeTcgplayerLatestSales(null), null);
@@ -544,7 +551,7 @@ test('parseManaPoolSealedId extracts product.id and falls back to listing mtgjso
   assert.equal(parsedDepth.sealedMtgjsonId, 'd5512a78-bb11-5566-a634-7c9e4fa91396');
 });
 
-test('normalizeManaPoolRecentSales converts cents, applies US sealed shipping, and caps recentSales at 5', () => {
+test('normalizeManaPoolRecentSales converts cents, applies US sealed shipping, and caps recentSales and stats window at 10', () => {
   const raw = [
     // qty 1 @ $39.98 (< $60) -> +$9.99 ship = $49.97/ea
     { id: '1', created_at: '2026-12-29T00:00:00+00:00', price: 3998, quantity: 1, language_id: 'EN' },
@@ -558,21 +565,28 @@ test('normalizeManaPoolRecentSales converts cents, applies US sealed shipping, a
     { id: '5', created_at: '2026-12-15T00:00:00+00:00', price: 3099, quantity: 1, language_id: 'EN' },
     // qty 2 @ $25.00 ($50.00 < $60) -> $9.99 order ship ($5.00/ea rounded) = $30.00/ea
     { id: '6', created_at: '2026-12-10T00:00:00+00:00', price: 2500, quantity: 2, language_id: 'EN' },
+    { id: '7', created_at: '2026-12-09T00:00:00+00:00', price: 4000, quantity: 1, language_id: 'EN' },
+    { id: '8', created_at: '2026-12-08T00:00:00+00:00', price: 4100, quantity: 1, language_id: 'EN' },
+    { id: '9', created_at: '2026-12-07T00:00:00+00:00', price: 4200, quantity: 1, language_id: 'EN' },
+    { id: '10', created_at: '2026-12-06T00:00:00+00:00', price: 3900, quantity: 1, language_id: 'EN' },
+    // Outliers beyond the 10-row cap must not affect summary stats
+    { id: '11', created_at: '2026-12-05T00:00:00+00:00', price: 9900, quantity: 5, language_id: 'EN' },
+    { id: '12', created_at: '2026-12-04T00:00:00+00:00', price: 1000, quantity: 5, language_id: 'EN' },
   ];
 
   const out = normalizeManaPoolRecentSales(raw);
   assert.ok(out);
-  assert.equal(out.count, 6);
-  assert.equal(out.totalUnitsSold, 10);
+  assert.equal(out.count, 10);
+  assert.equal(out.totalUnitsSold, 14);
   assert.equal(out.lastSalePrice, 49.97);
   assert.equal(out.lastSaleDate, '2026-12-29T00:00:00+00:00');
   assert.equal(out.minLandedPrice, 30);
   assert.equal(out.maxLandedPrice, 53.49);
-  // Item total: 39.98*6 + 43.50 + 30.99 + 50.00 = 364.37
-  // Shipping total: 9.99 * 5 orders = 49.95
-  // Weighted avg: (364.37 + 49.95) / 10 = 41.432 -> 41.43
-  assert.equal(out.avgLandedPrice, 41.43);
-  assert.equal(out.recentSales.length, 5);
+  // Item total: 39.98*6 + 43.50 + 30.99 + 50.00 + 40 + 41 + 42 + 39 = 526.37
+  // Shipping total: 9.99 * 9 orders = 89.91
+  // Weighted avg: (526.37 + 89.91) / 14 = 616.28 / 14 = 44.02
+  assert.equal(out.avgLandedPrice, 44.02);
+  assert.equal(out.recentSales.length, 10);
   assert.equal(out.recentSales[0].price, 39.98);
   assert.equal(out.recentSales[0].orderShipping, 9.99);
   assert.equal(out.recentSales[0].shippingPerUnit, 9.99);

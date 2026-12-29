@@ -220,7 +220,7 @@ async function fetchManaPoolRecentSales(sealedMtgjsonId, forceRefresh = false) {
       `${MP_SUPABASE_URL}/rest/v1/recent_sales_sealed` +
       `?select=id,created_at,price,quantity,language_id` +
       `&sealed_mtgjson_id=eq.${encodeURIComponent(sealedMtgjsonId)}` +
-      `&order=created_at.desc&limit=10`;
+      `&order=created_at.desc&limit=20`;
     const res = await fetch(url, {
       headers: {
         apikey: MP_SUPABASE_ANON_KEY,
@@ -314,7 +314,7 @@ async function fetchTcgplayerDepth(productId, forceRefresh = false) {
       body: JSON.stringify({
         listingType: 'ListingWithoutPhotos',
         offset: 0,
-        limit: 10,
+        limit: 20,
       }),
     }
   ).then(async (res) => {
