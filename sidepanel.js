@@ -1,3 +1,5 @@
+import { calcManaPoolSealedTotal } from './lib/depth.js';
+
 const TEST_TCG_URL =
   'https://www.tcgplayer.com/product/238746/magic-adventures-in-the-forgotten-realms-adventures-in-the-forgotten-realms-collector-booster-pack?Language=English';
 const TEST_MP_URL = 'https://manapool.com/sealed/afr/collector-booster-pack';
@@ -232,10 +234,15 @@ function renderRecentSalesCard(tcgSales, mpSales) {
 
   const mpRowsHtml = mpRows
     .map((row) => {
-      const mpTooltip = `Mana Pool item price: ${fmtMoney(row.price)}`;
+      const mpTooltip =
+        row.orderShipping > 0
+          ? row.quantity > 1
+            ? `Item ${fmtMoney(row.price)} + ${fmtMoney(row.shippingPerUnit)}/ea (${fmtMoney(row.orderShipping)} order ship) = ${fmtMoney(row.landedPrice)}`
+            : `Item ${fmtMoney(row.price)} + ${fmtMoney(row.orderShipping)} ship = ${fmtMoney(row.landedPrice)}`
+          : `Item ${fmtMoney(row.price)} (Free shipping ≥$60)`;
       return `
         <div class="sales-col-row mono" title="${escapeHtml(mpTooltip)}">
-          <span class="sales-price">${fmtMoney(row.price)}</span>
+          <span class="sales-price">${fmtMoney(row.landedPrice)}</span>
           <span class="sales-qty">${row.quantity}</span>
           <span class="sales-age">${formatShortDateAgo(row.orderDate)}</span>
         </div>
@@ -244,7 +251,7 @@ function renderRecentSalesCard(tcgSales, mpSales) {
     .join('');
 
   const summaryTcg = hasTcg ? fmtMoney(tcgSales.avgLandedPrice) : '—';
-  const summaryMp = hasMp ? fmtMoney(mpSales.avgPrice) : '—';
+  const summaryMp = hasMp ? fmtMoney(mpSales.avgLandedPrice) : '—';
   const tcgUnits = hasTcg ? (tcgSales.totalUnitsSold ?? 0) : 0;
   const mpUnits = hasMp ? (mpSales.totalUnitsSold ?? 0) : 0;
 
@@ -258,7 +265,7 @@ function renderRecentSalesCard(tcgSales, mpSales) {
         ${renderRecentSalesColumn('col-divider', hasTcg, tcgRowsHtml)}
         ${renderRecentSalesColumn('', hasMp, mpRowsHtml)}
       </div>
-      <div class="depth-note">TCG: w/ ship · MP: item only</div>
+      <div class="depth-note">Both incl. ship (MP: +$9.99 &lt;$60, free ≥$60)</div>
     </details>
   `;
 }
@@ -286,8 +293,11 @@ function renderDualDepthCard(tcgListings, mpDepth) {
   const mpBands = Array.isArray(mpDepth?.bands) ? mpDepth.bands : [];
   if (tcgBands.length === 0 && mpBands.length === 0) return '';
 
-  const maxTcgQty = Math.max(1, ...tcgBands.map((b) => b.quantity || 0));
-  const maxMpQty = Math.max(1, ...mpBands.map((b) => b.quantity || 0));
+  const maxQty = Math.max(
+    1,
+    ...tcgBands.map((b) => b.quantity || 0),
+    ...mpBands.map((b) => b.quantity || 0)
+  );
   const tcgQtyText = tcgListings
     ? tcgListings.isPartial
       ? `${tcgListings.totalQuantity}+`
@@ -316,14 +326,14 @@ function renderDualDepthCard(tcgListings, mpDepth) {
             return `
               <div class="depth-compare-row">
                 <div class="depth-band-col">${escapeHtml(label)}</div>
-                ${renderDepthCell(tcgBand, maxTcgQty, 'col-divider')}
-                ${renderDepthCell(mpBand, maxMpQty)}
+                ${renderDepthCell(tcgBand, maxQty, 'col-divider depth-cell-tcg')}
+                ${renderDepthCell(mpBand, maxQty, 'depth-cell-mp')}
               </div>
             `;
           })
           .join('')}
       </div>
-      <div class="depth-note">TCG: w/ ship · MP: item only · (n) = cumulative</div>
+      <div class="depth-note">Both incl. ship (MP: +$9.99 &lt;$60, free ≥$60) · (n) = cumulative</div>
     </details>
   `;
 }
@@ -334,9 +344,12 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   const tcgLowestTotal = hasLoadedTcgListings
     ? (tcgListings?.lowestTotalPrice ?? null)
     : (tcg?.lowestPriceWithShipping ?? tcg?.lowestPrice ?? null);
-  const tcgLowestBase = hasLoadedTcgListings
-    ? (tcgListings?.lowestBasePrice ?? null)
-    : (tcg?.lowestPrice ?? null);
+  const tcgSubText =
+    tcgLowestTotal == null
+      ? '—'
+      : tcgListings?.topListings?.[0]?.shippingPrice === 0
+        ? 'Free shipping'
+        : 'Incl. shipping';
   const tcgQtyText = tcgListings
     ? tcgListings.isPartial
       ? `${tcgListings.totalQuantity}+`
@@ -344,6 +357,37 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
     : hasLoadedTcgListings
       ? '0'
       : '—';
+
+  const mpFallback =
+    typeof mp?.lowPrice === 'number' && Number.isFinite(mp.lowPrice) && mp.lowPrice > 0
+      ? calcManaPoolSealedTotal(mp.lowPrice, 'US')
+      : null;
+  const hasMpDepthLow = mpDepth?.lowestTotalPrice != null;
+  const mpLowestTotal = hasMpDepthLow
+    ? mpDepth.lowestTotalPrice
+    : (mpFallback?.landedPrice ?? null);
+  const mpLowestShip = hasMpDepthLow
+    ? (mpDepth.lowestTotalShipping ?? 0)
+    : (mpFallback?.shippingPrice ?? 0);
+  const mpLowestBase = hasMpDepthLow
+    ? (mpDepth.lowestTotalBasePrice ?? null)
+    : (mpFallback?.basePrice ?? null);
+  const mpLowestCountry = hasMpDepthLow
+    ? (mpDepth.lowestTotalCountry || 'US')
+    : (mpFallback?.country || 'US');
+  const mpThreshold = mpLowestCountry === 'CA' ? 200 : 60;
+  const mpTitle =
+    mpLowestTotal == null
+      ? 'No Mana Pool total price available'
+      : mpLowestShip > 0
+        ? `Item ${fmtMoney(mpLowestBase)} + ${fmtMoney(mpLowestShip)} ship = ${fmtMoney(mpLowestTotal)}`
+        : `Item ${fmtMoney(mpLowestBase)} (Free shipping ≥$${mpThreshold})`;
+  const mpSubText =
+    mpLowestTotal == null
+      ? '—'
+      : mpLowestShip > 0
+        ? `+${fmtMoney(mpLowestShip)} ${mpLowestCountry === 'CA' ? 'CA ' : ''}ship (&lt;$${mpThreshold})`
+        : `Free ship (≥$${mpThreshold})`;
   const mpQtyText = mp?.availableQuantity ?? mpDepth?.totalQuantity ?? '—';
 
   return `
@@ -352,18 +396,18 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
         <div class="price-col col-divider">
           <div class="price-col-head">
             <span class="price-col-label">TCGplayer</span>
-            <span class="price-basis">Base</span>
+            <span class="price-basis">Total</span>
           </div>
-          <div class="price-main mono">${fmtMoney(tcgLowestBase)}</div>
-          <div class="price-sub mono" title="Lowest total price including shipping">Total <strong>${fmtMoney(tcgLowestTotal)}</strong></div>
+          <div class="price-main mono" title="Lowest total price including shipping">${fmtMoney(tcgLowestTotal)}</div>
+          <div class="price-sub">${tcgSubText}</div>
         </div>
         <div class="price-col">
           <div class="price-col-head">
             <span class="price-col-label">Mana Pool</span>
-            <span class="price-basis">Base</span>
+            <span class="price-basis">Total</span>
           </div>
-          <div class="price-main mono">${fmtMoney(mp?.lowPrice)}</div>
-          <div class="price-sub" title="Mana Pool listing data is item price only; shipping is calculated at checkout">Total: +ship</div>
+          <div class="price-main mono" title="${escapeHtml(mpTitle)}">${fmtMoney(mpLowestTotal)}</div>
+          <div class="price-sub">${mpSubText}</div>
         </div>
       </div>
       <div class="prices-meta-split">

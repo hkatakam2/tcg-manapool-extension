@@ -287,7 +287,7 @@ html, body {
   background: var(--surface-alt);
 }
 
-/* Prices Card (Base-First Split) */
+/* Prices Card (Total-Price Split) */
 .prices-card {
   padding: 0;
   gap: 0;
@@ -567,13 +567,24 @@ html, body {
   position: absolute;
   top: 0;
   bottom: 0;
-  right: 0;
+  z-index: 0;
   background: var(--depth-bar);
   pointer-events: none;
 }
 
+.depth-cell-tcg .depth-bar {
+  right: 0;
+  left: auto;
+}
+
+.depth-cell-mp .depth-bar {
+  left: 0;
+  right: auto;
+}
+
 .depth-qty {
   position: relative;
+  z-index: 1;
   font-size: 10px;
   color: var(--text);
   white-space: nowrap;
@@ -592,6 +603,7 @@ html, body {
 
 .depth-sub {
   position: relative;
+  z-index: 1;
   font-size: 9px;
   color: var(--text-muted);
   white-space: nowrap;
