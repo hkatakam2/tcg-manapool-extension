@@ -4,6 +4,8 @@ import {
   buildDepthBands,
   unflattenSvelteKitData,
   parseManaPoolDepthPayload,
+  parseManaPoolSealedId,
+  normalizeManaPoolRecentSales,
   normalizeTcgplayerListings,
   normalizeTcgplayerLatestSales,
 } from '../lib/depth.js';
@@ -401,3 +403,109 @@ test('normalizeTcgplayerLatestSales excludes photo sales and returns null when a
   };
   assert.equal(normalizeTcgplayerLatestSales(allPhotos), null);
 });
+
+test('parseManaPoolSealedId extracts product.id and falls back to listing mtgjsonId', () => {
+  assert.equal(parseManaPoolSealedId(''), null);
+  assert.equal(parseManaPoolSealedId('not-json'), null);
+  assert.equal(parseManaPoolSealedId(JSON.stringify({ type: 'data', nodes: [] })), null);
+
+  const withProductOnly = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [{ product: 1, listings: 2 }, { id: 3 }, [], '4278c6c0-f7ca-5c8b-abfc-5a4537315a22'],
+      },
+    ],
+  });
+  assert.equal(
+    parseManaPoolSealedId(withProductOnly),
+    '4278c6c0-f7ca-5c8b-abfc-5a4537315a22'
+  );
+
+  const fallbackListing = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [
+          { listings: 1 },
+          [2],
+          { priceCents: 3, quantityAvailable: 4, sellerId: 5, country: 6, product: 7 },
+          599,
+          2,
+          's1',
+          'US',
+          { languageId: 8, mtgjsonId: 9 },
+          'EN',
+          'd5512a78-bb11-5566-a634-7c9e4fa91396',
+        ],
+      },
+    ],
+  });
+  assert.equal(
+    parseManaPoolSealedId(fallbackListing),
+    'd5512a78-bb11-5566-a634-7c9e4fa91396'
+  );
+
+  const parsedDepth = parseManaPoolDepthPayload(fallbackListing);
+  assert.ok(parsedDepth);
+  assert.equal(parsedDepth.sealedMtgjsonId, 'd5512a78-bb11-5566-a634-7c9e4fa91396');
+});
+
+test('normalizeManaPoolRecentSales converts cents, computes weighted average, and caps recentSales at 5', () => {
+  const raw = [
+    { id: '1', created_at: '2026-12-29T00:00:00+00:00', price: 3998, quantity: 1, language_id: 'EN' },
+    { id: '2', created_at: '2026-12-26T00:00:00+00:00', price: 3998, quantity: 4, language_id: 'EN' },
+    { id: '3', created_at: '2026-12-25T00:00:00+00:00', price: 4350, quantity: 1, language_id: 'EN' },
+    { id: '4', created_at: '2026-12-20T00:00:00+00:00', price: 3998, quantity: 1, language_id: 'EN' },
+    { id: '5', created_at: '2026-12-15T00:00:00+00:00', price: 3099, quantity: 1, language_id: 'EN' },
+    { id: '6', created_at: '2026-12-10T00:00:00+00:00', price: 3500, quantity: 2, language_id: 'EN' },
+  ];
+
+  const out = normalizeManaPoolRecentSales(raw);
+  assert.ok(out);
+  assert.equal(out.count, 6);
+  assert.equal(out.totalUnitsSold, 10);
+  assert.equal(out.lastSalePrice, 39.98);
+  assert.equal(out.lastSaleDate, '2026-12-29T00:00:00+00:00');
+  assert.equal(out.minPrice, 30.99);
+  assert.equal(out.maxPrice, 43.5);
+  // (39.98*6 + 43.50 + 30.99 + 35.00*2) / 10 = (239.88 + 43.50 + 30.99 + 70.00) / 10 = 38.437 -> 38.44
+  assert.equal(out.avgPrice, 38.44);
+  assert.equal(out.recentSales.length, 5);
+  assert.equal(out.recentSales[0].price, 39.98);
+  assert.equal(out.recentSales[0].languageId, 'EN');
+});
+
+test('normalizeManaPoolRecentSales prefers EN, falls back to non-EN, and handles invalid inputs', () => {
+  const mixedLang = [
+    { created_at: '2026-12-20T00:00:00+00:00', price: 500, quantity: 2, language_id: 'JP' },
+    { created_at: '2026-12-19T00:00:00+00:00', price: 600, quantity: 1, language_id: 'EN' },
+  ];
+  const enOnly = normalizeManaPoolRecentSales(mixedLang);
+  assert.ok(enOnly);
+  assert.equal(enOnly.count, 1);
+  assert.equal(enOnly.avgPrice, 6);
+
+  const jpOnly = [
+    { created_at: '2026-12-20T00:00:00+00:00', price: 525, quantity: 2, language_id: 'JP' },
+  ];
+  const fallback = normalizeManaPoolRecentSales(jpOnly);
+  assert.ok(fallback);
+  assert.equal(fallback.count, 1);
+  assert.equal(fallback.avgPrice, 5.25);
+  assert.equal(fallback.recentSales[0].languageId, 'JP');
+
+  const withInvalid = [
+    null,
+    { created_at: '2026-12-20T00:00:00+00:00', price: 0, quantity: 1, language_id: 'EN' },
+    { created_at: '2026-12-20T00:00:00+00:00', price: -500, quantity: 1, language_id: 'EN' },
+    { created_at: '2026-12-20T00:00:00+00:00', price: 599, quantity: 0, language_id: 'EN' },
+    { created_at: '2026-12-20T00:00:00+00:00', price: '599', quantity: 1, language_id: 'EN' },
+  ];
+  assert.equal(normalizeManaPoolRecentSales(withInvalid), null);
+  assert.equal(normalizeManaPoolRecentSales([]), null);
+  assert.equal(normalizeManaPoolRecentSales(null), null);
+});
+

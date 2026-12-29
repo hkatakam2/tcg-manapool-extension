@@ -179,49 +179,97 @@ function fmtCompactRange(minPrice, maxPrice) {
   return `$${minPrice.toFixed(2)}–${maxPrice.toFixed(2)}`;
 }
 
-function renderRecentSalesCard(latestSales) {
-  const rows = latestSales?.recentSales;
-  const hasSales = Array.isArray(rows) && rows.length > 0;
+function renderRecentSalesColumn(title, hasSales, metaText, rowsHtml) {
+  return `
+    <div class="sales-col">
+      <div class="sales-col-header">
+        <span class="price-col-label">${escapeHtml(title)}</span>
+        <span class="sales-col-meta mono">${escapeHtml(metaText)}</span>
+      </div>
+      ${
+        hasSales
+          ? `<div class="sales-col-list">${rowsHtml}</div>`
+          : `<div class="sales-col-empty">No recent sales</div>`
+      }
+    </div>
+  `;
+}
 
-  if (!hasSales) {
+function renderRecentSalesCard(tcgSales, mpSales) {
+  const tcgRows = Array.isArray(tcgSales?.recentSales) ? tcgSales.recentSales : [];
+  const mpRows = Array.isArray(mpSales?.recentSales) ? mpSales.recentSales : [];
+  const hasTcg = tcgRows.length > 0;
+  const hasMp = mpRows.length > 0;
+
+  if (!hasTcg && !hasMp) {
     return `
       <details class="card depth-card" open>
         <summary class="depth-summary">
           <span class="section-title">Recent Sales</span>
           <span class="pill pill-muted">Unavailable</span>
         </summary>
-        <div class="sales-empty">No recent TCGplayer sales data available.</div>
+        <div class="sales-empty">No recent sales data available for TCGplayer or Mana Pool.</div>
       </details>
     `;
   }
+
+  const tcgRowsHtml = tcgRows
+    .map((row) => {
+      const shipSub =
+        row.shippingPrice > 0 ? `+${fmtMoney(row.shippingPrice)} ship` : 'Free ship';
+      return `
+        <div class="sales-col-row">
+          <div class="depth-left-stack">
+            <span class="depth-price mono">${fmtMoney(row.landedPrice)}</span>
+            <span class="depth-sub mono">${shipSub}</span>
+          </div>
+          <div class="depth-right-stack mono">
+            <span class="depth-qty">×${row.quantity}</span>
+            <span class="depth-sub">${formatShortDateAgo(row.orderDate)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const mpRowsHtml = mpRows
+    .map((row) => {
+      const lang = row.languageId && row.languageId !== 'EN' ? ` · ${escapeHtml(row.languageId)}` : '';
+      return `
+        <div class="sales-col-row">
+          <div class="depth-left-stack">
+            <span class="depth-price mono">${fmtMoney(row.price)}</span>
+            <span class="depth-sub mono">Item${lang}</span>
+          </div>
+          <div class="depth-right-stack mono">
+            <span class="depth-qty">×${row.quantity}</span>
+            <span class="depth-sub">${formatShortDateAgo(row.orderDate)}</span>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const summaryTcg = hasTcg ? fmtMoney(tcgSales.avgLandedPrice) : '—';
+  const summaryMp = hasMp ? fmtMoney(mpSales.avgPrice) : '—';
+  const tcgMeta = hasTcg
+    ? `Avg ${fmtMoney(tcgSales.avgLandedPrice)} · ${tcgSales.totalUnitsSold} sold`
+    : 'No recent sales';
+  const mpMeta = hasMp
+    ? `Avg ${fmtMoney(mpSales.avgPrice)} · ${mpSales.totalUnitsSold} sold`
+    : 'No recent sales';
 
   return `
     <details class="card depth-card" open>
       <summary class="depth-summary">
         <span class="section-title">Recent Sales</span>
-        <span class="pill pill-muted mono">TCG · Avg ${fmtMoney(latestSales.avgLandedPrice)} · ${latestSales.totalUnitsSold} sold</span>
+        <span class="pill pill-muted mono">TCG ${summaryTcg} · MP ${summaryMp}</span>
       </summary>
-      <div class="depth-list">
-        ${rows
-          .map((row) => {
-            const shipSub =
-              row.shippingPrice > 0 ? `+${fmtMoney(row.shippingPrice)} ship` : 'Free ship';
-            return `
-              <div class="sales-row">
-                <div class="depth-left-stack">
-                  <span class="depth-price mono">${fmtMoney(row.landedPrice)}</span>
-                  <span class="depth-sub mono">${shipSub}</span>
-                </div>
-                <div class="depth-right mono">
-                  <span class="depth-qty">×${row.quantity}</span>
-                  <span class="depth-cum">${formatShortDateAgo(row.orderDate)}</span>
-                </div>
-              </div>
-            `;
-          })
-          .join('')}
+      <div class="sales-compare-grid">
+        ${renderRecentSalesColumn('TCGplayer', hasTcg, tcgMeta, tcgRowsHtml)}
+        ${renderRecentSalesColumn('Mana Pool', hasMp, mpMeta, mpRowsHtml)}
       </div>
-      <div class="depth-note">TCGplayer sales · Mana Pool does not publish sales history</div>
+      <div class="depth-note">TCG: landed (item+ship) · MP: item ($0 buyer fee)</div>
     </details>
   `;
 }
@@ -424,7 +472,7 @@ function renderComparison(c) {
     ${notices.map((n) => `<div class="notice-box">${n}</div>`).join('')}
 
     ${renderPricesCard(tcg, mp, c.manapoolDepth, c.tcgplayerDepth)}
-    ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales)}
+    ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales)}
     ${renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth)}
   `;
 }
