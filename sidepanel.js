@@ -293,8 +293,11 @@ function renderDualDepthCard(tcgListings, mpDepth) {
   const mpBands = Array.isArray(mpDepth?.bands) ? mpDepth.bands : [];
   if (tcgBands.length === 0 && mpBands.length === 0) return '';
 
-  const maxTcgQty = Math.max(1, ...tcgBands.map((b) => b.quantity || 0));
-  const maxMpQty = Math.max(1, ...mpBands.map((b) => b.quantity || 0));
+  const maxQty = Math.max(
+    1,
+    ...tcgBands.map((b) => b.quantity || 0),
+    ...mpBands.map((b) => b.quantity || 0)
+  );
   const tcgQtyText = tcgListings
     ? tcgListings.isPartial
       ? `${tcgListings.totalQuantity}+`
@@ -323,8 +326,8 @@ function renderDualDepthCard(tcgListings, mpDepth) {
             return `
               <div class="depth-compare-row">
                 <div class="depth-band-col">${escapeHtml(label)}</div>
-                ${renderDepthCell(tcgBand, maxTcgQty, 'col-divider')}
-                ${renderDepthCell(mpBand, maxMpQty)}
+                ${renderDepthCell(tcgBand, maxQty, 'col-divider depth-cell-tcg')}
+                ${renderDepthCell(mpBand, maxQty, 'depth-cell-mp')}
               </div>
             `;
           })
