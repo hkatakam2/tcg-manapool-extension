@@ -236,16 +236,10 @@ function renderRecentSalesCard(tcgSales, mpSales) {
 
   const mpRowsHtml = mpRows
     .map((row) => {
-      const isNonEn = row.languageId && row.languageId !== 'EN';
-      const langTag = isNonEn
-        ? ` <span class="sales-lang">${escapeHtml(row.languageId)}</span>`
-        : '';
-      const mpTooltip = isNonEn
-        ? `Item ${fmtMoney(row.price)} ($0 buyer fee) · ${row.languageId}`
-        : `Item ${fmtMoney(row.price)} ($0 buyer fee)`;
+      const mpTooltip = `Mana Pool item price: ${fmtMoney(row.price)}`;
       return `
         <div class="sales-col-row mono" title="${escapeHtml(mpTooltip)}">
-          <span class="sales-price">${fmtMoney(row.price)}${langTag}</span>
+          <span class="sales-price">${fmtMoney(row.price)}</span>
           <span class="sales-qty">${row.quantity}</span>
           <span class="sales-age">${formatShortDateAgo(row.orderDate)}</span>
         </div>
@@ -272,7 +266,7 @@ function renderRecentSalesCard(tcgSales, mpSales) {
         ${renderRecentSalesColumn('TCGplayer', hasTcg, tcgMeta, tcgRowsHtml)}
         ${renderRecentSalesColumn('Mana Pool', hasMp, mpMeta, mpRowsHtml)}
       </div>
-      <div class="depth-note">TCG: landed (item+ship) · MP: item ($0 buyer fee)</div>
+      <div class="depth-note">TCG: w/ ship · MP: item only</div>
     </details>
   `;
 }
@@ -341,7 +335,7 @@ function renderDualDepthCard(tcgListings, mpDepth) {
           })
           .join('')}
       </div>
-      <div class="depth-note">TCG: landed (item+ship) · MP: item ($0 buyer fee) · c = cumulative</div>
+      <div class="depth-note">TCG: w/ ship · MP: item only · c = cumulative</div>
     </details>
   `;
 }
@@ -378,7 +372,7 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
         <div class="price-headline-box">
           <div class="price-col-label">Mana Pool</div>
           <div class="market-price mono">${fmtMoney(mp?.lowPrice)}</div>
-          <div class="market-sub">Lowest item · +ship</div>
+          <div class="market-sub">Lowest item only</div>
         </div>
       </div>
       <div class="compare-table">
