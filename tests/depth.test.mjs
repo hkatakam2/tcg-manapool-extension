@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildDepthBands,
+  calcManaPoolSealedShipping,
+  calcManaPoolSealedTotal,
   unflattenSvelteKitData,
   parseManaPoolDepthPayload,
   parseManaPoolSealedId,
@@ -103,16 +105,109 @@ test('parseManaPoolDepthPayload parses NDJSON SvelteKit stream, filters EN, sort
   assert.equal(parsed.totalListings, 6);
   assert.equal(parsed.sellerCount, 5); // seller-a appears twice
   assert.equal(parsed.totalQuantity, 13);
-  assert.equal(parsed.lowPrice, 39.98);
-  assert.equal(parsed.medianPrice, 41.75); // middle of [39.98, 40, 41.5, 42, 43, 44]
-  assert.equal(parsed.fifthUnitPrice, 40); // qty 2 at 39.98 + qty 3 at 40.00 => 5
+  // US < $60 adds $9.99; CA ($41.50) adds $19.99 = $61.49 and sorts last!
+  // Sorted landed: [49.97 x2, 49.99 x3, 51.99 x4, 52.99 x2, 53.99 x1, 61.49 x1]
+  assert.equal(parsed.lowPrice, 49.97);
+  assert.equal(parsed.lowestBasePrice, 39.98);
+  assert.equal(parsed.lowestTotalPrice, 49.97);
+  assert.equal(parsed.lowestTotalBasePrice, 39.98);
+  assert.equal(parsed.lowestTotalShipping, 9.99);
+  assert.equal(parsed.lowestTotalCountry, 'US');
+  assert.equal(parsed.medianPrice, 52.49); // middle of [49.97, 49.99, 51.99, 52.99, 53.99, 61.49]
+  assert.equal(parsed.fifthUnitPrice, 49.99); // qty 2 at 49.97 + qty 3 at 49.99 => 5
   assert.equal(parsed.topListings.length, 5);
   assert.equal(parsed.bands.length, 5);
   assert.equal(parsed.topListings[0].price, 39.98);
+  assert.equal(parsed.topListings[0].shippingPrice, 9.99);
+  assert.equal(parsed.topListings[0].landedPrice, 49.97);
   assert.equal(parsed.topListings[0].cumulativeQty, 2);
   assert.equal(parsed.topListings[1].price, 40);
+  assert.equal(parsed.topListings[1].landedPrice, 49.99);
   assert.equal(parsed.topListings[1].cumulativeQty, 5);
-  assert.equal(parsed.topListings[2].country, 'CA');
+  assert.equal(parsed.topListings[4].country, 'US');
+  assert.equal(parsed.topListings[4].landedPrice, 53.99);
+});
+
+test('calcManaPoolSealedShipping and calcManaPoolSealedTotal apply US and CA rules', () => {
+  // US domestic: < $60 -> $9.99; >= $60 -> $0
+  assert.equal(calcManaPoolSealedShipping(59.99, 'US'), 9.99);
+  assert.equal(calcManaPoolSealedShipping(60, 'US'), 0);
+  assert.equal(calcManaPoolSealedShipping(120, 'us'), 0);
+  assert.equal(calcManaPoolSealedShipping(40), 9.99);
+
+  // CA to US: < $200 -> $19.99; >= $200 -> $0
+  assert.equal(calcManaPoolSealedShipping(199.99, 'CA'), 19.99);
+  assert.equal(calcManaPoolSealedShipping(200, 'CA'), 0);
+  assert.equal(calcManaPoolSealedShipping(250, 'ca'), 0);
+
+  // Invalid / zero / negative
+  assert.equal(calcManaPoolSealedShipping(0, 'US'), 0);
+  assert.equal(calcManaPoolSealedShipping(-10, 'US'), 0);
+  assert.equal(calcManaPoolSealedShipping(NaN, 'US'), 0);
+
+  assert.deepEqual(calcManaPoolSealedTotal(40, 'US'), {
+    basePrice: 40,
+    shippingPrice: 9.99,
+    landedPrice: 49.99,
+    country: 'US',
+  });
+  assert.deepEqual(calcManaPoolSealedTotal(60, 'US'), {
+    basePrice: 60,
+    shippingPrice: 0,
+    landedPrice: 60,
+    country: 'US',
+  });
+  assert.deepEqual(calcManaPoolSealedTotal(100, 'CA'), {
+    basePrice: 100,
+    shippingPrice: 19.99,
+    landedPrice: 119.99,
+    country: 'CA',
+  });
+  assert.equal(calcManaPoolSealedTotal(0, 'US'), null);
+  assert.equal(calcManaPoolSealedTotal(null, 'US'), null);
+});
+
+test('parseManaPoolDepthPayload handles $60 threshold crossover where higher base wins on total price', () => {
+  const payload = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [
+          { listings: 1 },
+          [2, 5],
+          // $55.00 US -> $64.99 landed
+          { priceCents: 3, quantityAvailable: 4, sellerId: 8, country: 9, product: 10 },
+          5500,
+          2,
+          // $60.00 US -> $60.00 landed (free shipping!)
+          { priceCents: 6, quantityAvailable: 7, sellerId: 11, country: 9, product: 10 },
+          6000,
+          3,
+          's1',
+          'US',
+          { languageId: 12 },
+          's2',
+          'EN',
+        ],
+      },
+    ],
+  });
+
+  const parsed = parseManaPoolDepthPayload(payload);
+  assert.ok(parsed);
+  assert.equal(parsed.lowestBasePrice, 55);
+  assert.equal(parsed.lowestTotalPrice, 60);
+  assert.equal(parsed.lowestTotalBasePrice, 60);
+  assert.equal(parsed.lowestTotalShipping, 0);
+  assert.equal(parsed.lowestTotalCountry, 'US');
+  assert.equal(parsed.topListings[0].price, 60);
+  assert.equal(parsed.topListings[0].landedPrice, 60);
+  assert.equal(parsed.topListings[1].price, 55);
+  assert.equal(parsed.topListings[1].landedPrice, 64.99);
+  assert.equal(parsed.bands[0].minPrice, 60);
+  assert.equal(parsed.bands[0].quantity, 3);
+  assert.equal(parsed.bands[2].quantity, 2); // 64.99 is +8.3% above 60.00 -> +5-10% band
 });
 
 test('parseManaPoolDepthPayload enforces EN-only listings and handles bad input', () => {
@@ -449,29 +544,45 @@ test('parseManaPoolSealedId extracts product.id and falls back to listing mtgjso
   assert.equal(parsedDepth.sealedMtgjsonId, 'd5512a78-bb11-5566-a634-7c9e4fa91396');
 });
 
-test('normalizeManaPoolRecentSales converts cents, computes weighted average, and caps recentSales at 5', () => {
+test('normalizeManaPoolRecentSales converts cents, applies US sealed shipping, and caps recentSales at 5', () => {
   const raw = [
+    // qty 1 @ $39.98 (< $60) -> +$9.99 ship = $49.97/ea
     { id: '1', created_at: '2026-12-29T00:00:00+00:00', price: 3998, quantity: 1, language_id: 'EN' },
+    // qty 4 @ $39.98 ($159.92 >= $60) -> $0 ship = $39.98/ea
     { id: '2', created_at: '2026-12-26T00:00:00+00:00', price: 3998, quantity: 4, language_id: 'EN' },
+    // qty 1 @ $43.50 (< $60) -> +$9.99 ship = $53.49/ea
     { id: '3', created_at: '2026-12-25T00:00:00+00:00', price: 4350, quantity: 1, language_id: 'EN' },
+    // qty 1 @ $39.98 (< $60) -> +$9.99 ship = $49.97/ea
     { id: '4', created_at: '2026-12-20T00:00:00+00:00', price: 3998, quantity: 1, language_id: 'EN' },
+    // qty 1 @ $30.99 (< $60) -> +$9.99 ship = $40.98/ea
     { id: '5', created_at: '2026-12-15T00:00:00+00:00', price: 3099, quantity: 1, language_id: 'EN' },
-    { id: '6', created_at: '2026-12-10T00:00:00+00:00', price: 3500, quantity: 2, language_id: 'EN' },
+    // qty 2 @ $25.00 ($50.00 < $60) -> $9.99 order ship ($5.00/ea rounded) = $30.00/ea
+    { id: '6', created_at: '2026-12-10T00:00:00+00:00', price: 2500, quantity: 2, language_id: 'EN' },
   ];
 
   const out = normalizeManaPoolRecentSales(raw);
   assert.ok(out);
   assert.equal(out.count, 6);
   assert.equal(out.totalUnitsSold, 10);
-  assert.equal(out.lastSalePrice, 39.98);
+  assert.equal(out.lastSalePrice, 49.97);
   assert.equal(out.lastSaleDate, '2026-12-29T00:00:00+00:00');
-  assert.equal(out.minPrice, 30.99);
-  assert.equal(out.maxPrice, 43.5);
-  // (39.98*6 + 43.50 + 30.99 + 35.00*2) / 10 = (239.88 + 43.50 + 30.99 + 70.00) / 10 = 38.437 -> 38.44
-  assert.equal(out.avgPrice, 38.44);
+  assert.equal(out.minLandedPrice, 30);
+  assert.equal(out.maxLandedPrice, 53.49);
+  // Item total: 39.98*6 + 43.50 + 30.99 + 50.00 = 364.37
+  // Shipping total: 9.99 * 5 orders = 49.95
+  // Weighted avg: (364.37 + 49.95) / 10 = 41.432 -> 41.43
+  assert.equal(out.avgLandedPrice, 41.43);
   assert.equal(out.recentSales.length, 5);
   assert.equal(out.recentSales[0].price, 39.98);
+  assert.equal(out.recentSales[0].orderShipping, 9.99);
+  assert.equal(out.recentSales[0].shippingPerUnit, 9.99);
+  assert.equal(out.recentSales[0].landedPrice, 49.97);
   assert.equal(out.recentSales[0].languageId, 'EN');
+  // Multi-unit order hitting >= $60 gets free shipping
+  assert.equal(out.recentSales[1].orderSubtotal, 159.92);
+  assert.equal(out.recentSales[1].orderShipping, 0);
+  assert.equal(out.recentSales[1].shippingPerUnit, 0);
+  assert.equal(out.recentSales[1].landedPrice, 39.98);
 });
 
 test('normalizeManaPoolRecentSales enforces EN-only and handles invalid inputs', () => {
@@ -482,7 +593,7 @@ test('normalizeManaPoolRecentSales enforces EN-only and handles invalid inputs',
   const enOnly = normalizeManaPoolRecentSales(mixedLang);
   assert.ok(enOnly);
   assert.equal(enOnly.count, 1);
-  assert.equal(enOnly.avgPrice, 6);
+  assert.equal(enOnly.avgLandedPrice, 15.99); // $6.00 + $9.99 ship
 
   const jpOnly = [
     { created_at: '2026-12-20T00:00:00+00:00', price: 525, quantity: 2, language_id: 'JP' },
