@@ -45,17 +45,17 @@ function formatShortDateAgo(isoString) {
   const ts = Date.parse(isoString);
   if (Number.isNaN(ts)) return '—';
   const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
-  if (diffSec < 60) return 'just now';
+  if (diffSec < 60) return 'now';
   const diffMin = Math.floor(diffSec / 60);
-  if (diffMin < 60) return `${diffMin}m ago`;
+  if (diffMin < 60) return `${diffMin}m`;
   const diffHr = Math.floor(diffMin / 60);
-  if (diffHr < 24) return `${diffHr}h ago`;
+  if (diffHr < 24) return `${diffHr}h`;
   const diffDay = Math.floor(diffHr / 24);
-  if (diffDay < 14) return `${diffDay}d ago`;
+  if (diffDay < 14) return `${diffDay}d`;
   const diffWk = Math.floor(diffDay / 7);
-  if (diffWk < 8) return `${diffWk}w ago`;
+  if (diffWk < 8) return `${diffWk}w`;
   const diffMo = Math.floor(diffDay / 30);
-  return `${diffMo}mo ago`;
+  return `${diffMo}mo`;
 }
 
 async function getActiveTabUrl() {
@@ -188,7 +188,12 @@ function renderRecentSalesColumn(title, hasSales, metaText, rowsHtml) {
       </div>
       ${
         hasSales
-          ? `<div class="sales-col-list">${rowsHtml}</div>`
+          ? `<div class="sales-col-subhead">
+              <span>Price</span>
+              <span>Qty</span>
+              <span>Age</span>
+            </div>
+            <div class="sales-col-list">${rowsHtml}</div>`
           : `<div class="sales-col-empty">No recent sales</div>`
       }
     </div>
@@ -215,18 +220,15 @@ function renderRecentSalesCard(tcgSales, mpSales) {
 
   const tcgRowsHtml = tcgRows
     .map((row) => {
-      const shipSub =
-        row.shippingPrice > 0 ? `+${fmtMoney(row.shippingPrice)} ship` : 'Free ship';
+      const shipTooltip =
+        row.shippingPrice > 0
+          ? `Item ${fmtMoney(row.purchasePrice)} + ${fmtMoney(row.shippingPrice)} ship = ${fmtMoney(row.landedPrice)}`
+          : `Item ${fmtMoney(row.landedPrice)} (Free shipping)`;
       return `
-        <div class="sales-col-row">
-          <div class="depth-left-stack">
-            <span class="depth-price mono">${fmtMoney(row.landedPrice)}</span>
-            <span class="depth-sub mono">${shipSub}</span>
-          </div>
-          <div class="depth-right-stack mono">
-            <span class="depth-qty">×${row.quantity}</span>
-            <span class="depth-sub">${formatShortDateAgo(row.orderDate)}</span>
-          </div>
+        <div class="sales-col-row mono" title="${escapeHtml(shipTooltip)}">
+          <span class="sales-price">${fmtMoney(row.landedPrice)}</span>
+          <span class="sales-qty">${row.quantity}</span>
+          <span class="sales-age">${formatShortDateAgo(row.orderDate)}</span>
         </div>
       `;
     })
@@ -234,17 +236,12 @@ function renderRecentSalesCard(tcgSales, mpSales) {
 
   const mpRowsHtml = mpRows
     .map((row) => {
-      const lang = row.languageId && row.languageId !== 'EN' ? ` · ${escapeHtml(row.languageId)}` : '';
+      const mpTooltip = `Mana Pool item price: ${fmtMoney(row.price)}`;
       return `
-        <div class="sales-col-row">
-          <div class="depth-left-stack">
-            <span class="depth-price mono">${fmtMoney(row.price)}</span>
-            <span class="depth-sub mono">Item${lang}</span>
-          </div>
-          <div class="depth-right-stack mono">
-            <span class="depth-qty">×${row.quantity}</span>
-            <span class="depth-sub">${formatShortDateAgo(row.orderDate)}</span>
-          </div>
+        <div class="sales-col-row mono" title="${escapeHtml(mpTooltip)}">
+          <span class="sales-price">${fmtMoney(row.price)}</span>
+          <span class="sales-qty">${row.quantity}</span>
+          <span class="sales-age">${formatShortDateAgo(row.orderDate)}</span>
         </div>
       `;
     })
@@ -269,7 +266,7 @@ function renderRecentSalesCard(tcgSales, mpSales) {
         ${renderRecentSalesColumn('TCGplayer', hasTcg, tcgMeta, tcgRowsHtml)}
         ${renderRecentSalesColumn('Mana Pool', hasMp, mpMeta, mpRowsHtml)}
       </div>
-      <div class="depth-note">TCG: landed (item+ship) · MP: item ($0 buyer fee)</div>
+      <div class="depth-note">TCG: w/ ship · MP: item only</div>
     </details>
   `;
 }
@@ -287,7 +284,7 @@ function renderDepthCell(band, maxQty) {
       ${isEmpty ? '' : `<div class="depth-bar" style="width: ${pct}%"></div>`}
       <div class="depth-cell-content">
         <div class="depth-cell-top mono">
-          <span class="depth-qty">${isEmpty ? '0' : `×${band.quantity}`}</span>
+          <span class="depth-qty">${isEmpty ? '0' : band.quantity}</span>
           <span class="depth-cum-sm">${band.cumulativeQty}c</span>
         </div>
         <div class="depth-sub mono">${rangeText}</div>
@@ -338,7 +335,7 @@ function renderDualDepthCard(tcgListings, mpDepth) {
           })
           .join('')}
       </div>
-      <div class="depth-note">TCG: landed (item+ship) · MP: item ($0 buyer fee) · c = cumulative</div>
+      <div class="depth-note">TCG: w/ ship · MP: item only · c = cumulative</div>
     </details>
   `;
 }
@@ -361,14 +358,6 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
       : '—';
   const mpQtyText = mp?.availableQuantity ?? mpDepth?.totalQuantity ?? '—';
 
-  const tcgListingsText =
-    tcg?.listings != null && tcg?.sellers != null
-      ? `${tcg.listings} / ${tcg.sellers}`
-      : (tcg?.listings ?? '—');
-  const mpListingsText = mpDepth
-    ? `${mpDepth.totalListings} / ${mpDepth.sellerCount}`
-    : '—';
-
   return `
     <section class="card">
       <div class="section-header">
@@ -383,7 +372,7 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
         <div class="price-headline-box">
           <div class="price-col-label">Mana Pool</div>
           <div class="market-price mono">${fmtMoney(mp?.lowPrice)}</div>
-          <div class="market-sub">Lowest item · +ship</div>
+          <div class="market-sub">Lowest item only</div>
         </div>
       </div>
       <div class="compare-table">
@@ -403,24 +392,9 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
           <span class="mono">${fmtMoney(mp?.marketPrice)}</span>
         </div>
         <div class="compare-row">
-          <span>Listed Median</span>
-          <span class="mono">${fmtMoney(tcg?.medianPrice)}</span>
-          <span class="mono">${fmtMoney(mpDepth?.medianPrice)}</span>
-        </div>
-        <div class="compare-row">
           <span>Available Qty</span>
           <span class="mono">${tcgQtyText}</span>
           <span class="mono">${mpQtyText}</span>
-        </div>
-        <div class="compare-row">
-          <span>Listings / Sellers</span>
-          <span class="mono">${tcgListingsText}</span>
-          <span class="mono">${mpListingsText}</span>
-        </div>
-        <div class="compare-row">
-          <span>5th Unit Price</span>
-          <span class="mono">${fmtMoney(tcgListings?.fifthUnitPrice)}</span>
-          <span class="mono">${fmtMoney(mpDepth?.fifthUnitPrice)}</span>
         </div>
       </div>
     </section>

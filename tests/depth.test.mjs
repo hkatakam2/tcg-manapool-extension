@@ -115,7 +115,7 @@ test('parseManaPoolDepthPayload parses NDJSON SvelteKit stream, filters EN, sort
   assert.equal(parsed.topListings[2].country, 'CA');
 });
 
-test('parseManaPoolDepthPayload falls back to all listings when no EN listings exist and handles bad input', () => {
+test('parseManaPoolDepthPayload enforces EN-only listings and handles bad input', () => {
   assert.equal(parseManaPoolDepthPayload(''), null);
   assert.equal(parseManaPoolDepthPayload('not-json'), null);
   assert.equal(parseManaPoolDepthPayload(JSON.stringify({ type: 'data', nodes: [] })), null);
@@ -139,11 +139,7 @@ test('parseManaPoolDepthPayload falls back to all listings when no EN listings e
       },
     ],
   });
-  const parsed = parseManaPoolDepthPayload(jpOnly);
-  assert.ok(parsed);
-  assert.equal(parsed.totalListings, 1);
-  assert.equal(parsed.lowPrice, 55);
-  assert.equal(parsed.fifthUnitPrice, null);
+  assert.equal(parseManaPoolDepthPayload(jpOnly), null);
 });
 
 test('normalizeTcgplayerListings sorts by landed price, computes verifiedFloor and fifthUnitPrice', () => {
@@ -478,7 +474,7 @@ test('normalizeManaPoolRecentSales converts cents, computes weighted average, an
   assert.equal(out.recentSales[0].languageId, 'EN');
 });
 
-test('normalizeManaPoolRecentSales prefers EN, falls back to non-EN, and handles invalid inputs', () => {
+test('normalizeManaPoolRecentSales enforces EN-only and handles invalid inputs', () => {
   const mixedLang = [
     { created_at: '2026-12-20T00:00:00+00:00', price: 500, quantity: 2, language_id: 'JP' },
     { created_at: '2026-12-19T00:00:00+00:00', price: 600, quantity: 1, language_id: 'EN' },
@@ -491,11 +487,7 @@ test('normalizeManaPoolRecentSales prefers EN, falls back to non-EN, and handles
   const jpOnly = [
     { created_at: '2026-12-20T00:00:00+00:00', price: 525, quantity: 2, language_id: 'JP' },
   ];
-  const fallback = normalizeManaPoolRecentSales(jpOnly);
-  assert.ok(fallback);
-  assert.equal(fallback.count, 1);
-  assert.equal(fallback.avgPrice, 5.25);
-  assert.equal(fallback.recentSales[0].languageId, 'JP');
+  assert.equal(normalizeManaPoolRecentSales(jpOnly), null);
 
   const withInvalid = [
     null,
