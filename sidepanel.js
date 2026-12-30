@@ -273,18 +273,22 @@ function renderRecentSalesCard(tcgSales, mpSales) {
   `;
 }
 
-function renderDepthCell(band, maxQty, extraClass = '') {
-  const classes = `depth-cell${extraClass ? ` ${extraClass}` : ''}`;
-  if (!band) {
-    return `<div class="${classes} depth-cell-empty"><span class="depth-sub mono">—</span></div>`;
-  }
-  const isEmpty = !band.quantity || band.quantity <= 0;
+function renderDepthCell(band, maxQty, { side, rangeText = '', label = '' }) {
+  const isTcg = side === 'tcg';
+  const classes = `depth-cell ${isTcg ? 'col-divider depth-cell-tcg' : 'depth-cell-mp'}`;
+  const isEmpty = !band || !band.quantity || band.quantity <= 0;
   const pct = isEmpty ? 0 : Math.max(8, Math.round((band.quantity / maxQty) * 100));
+  const qtyHtml = band
+    ? `<span class="depth-qty mono"><strong>${isEmpty ? '0' : band.quantity}</strong> <span class="depth-cum-sm">(${band.cumulativeQty})</span></span>`
+    : `<span class="depth-cum-sm mono">—</span>`;
+  const sideLabelHtml = isTcg
+    ? `<span class="depth-sub mono">${escapeHtml(rangeText)}</span>`
+    : `<span class="depth-band-label">${escapeHtml(label)}</span>`;
 
   return `
     <div class="${classes}${isEmpty ? ' depth-cell-empty' : ''}">
       ${isEmpty ? '' : `<div class="depth-bar" style="width: ${pct}%"></div>`}
-      <span class="depth-qty mono"><strong>${isEmpty ? '0' : band.quantity}</strong> <span class="depth-cum-sm">(${band.cumulativeQty})</span></span>
+      ${isTcg ? `${sideLabelHtml}${qtyHtml}` : `${qtyHtml}${sideLabelHtml}`}
     </div>
   `;
 }
@@ -348,13 +352,9 @@ function renderDualDepthCard(tcgListings, mpDepth) {
     const isBelowLow = refBand?.key === 'below_low';
 
     return `
-      <div class="depth-compare-row${isBelowLow ? ' depth-row-below' : ''}">
-        <div class="depth-band-col">
-          <span class="depth-band-label">${escapeHtml(label)}</span>
-          <span class="depth-band-range mono" title="${escapeHtml(rangeText)}">${escapeHtml(rangeText)}</span>
-        </div>
-        ${renderDepthCell(tcgBand, maxQty, 'col-divider depth-cell-tcg')}
-        ${renderDepthCell(mpBand, maxQty, 'depth-cell-mp')}
+      <div class="depth-compare-row${isBelowLow ? ' depth-row-below' : ''}" title="${escapeHtml(`${label}: ${rangeText}`)}">
+        ${renderDepthCell(tcgBand, maxQty, { side: 'tcg', rangeText })}
+        ${renderDepthCell(mpBand, maxQty, { side: 'mp', label })}
       </div>
     `;
   }).join('');
@@ -367,9 +367,8 @@ function renderDualDepthCard(tcgListings, mpDepth) {
       </summary>
       <div class="depth-compare-table">
         <div class="depth-compare-header">
-          <span>Band</span>
-          <span class="col-divider">TCGplayer</span>
-          <span>Mana Pool</span>
+          <span class="col-divider"><span>Price</span><span>TCGplayer</span></span>
+          <span><span>Mana Pool</span><span>Band</span></span>
         </div>
         ${rowsHtml}
       </div>

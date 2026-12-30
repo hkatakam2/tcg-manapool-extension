@@ -512,7 +512,7 @@ html, body {
 
 .depth-compare-header {
   display: grid;
-  grid-template-columns: 136px 1fr 1fr;
+  grid-template-columns: 1fr 1fr;
   align-items: center;
   font-size: 9px;
   font-weight: 700;
@@ -524,16 +524,16 @@ html, body {
 }
 
 .depth-compare-header > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   padding: 3px 6px;
-}
-
-.depth-compare-header > span:nth-child(2) {
-  text-align: right;
+  white-space: nowrap;
 }
 
 .depth-compare-row {
   display: grid;
-  grid-template-columns: 136px 1fr 1fr;
+  grid-template-columns: 1fr 1fr;
   align-items: stretch;
   border-bottom: 1px solid var(--border);
 }
@@ -546,53 +546,29 @@ html, body {
   background: var(--surface-alt);
 }
 
-.depth-band-col {
-  display: flex;
-  flex-direction: row;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px;
-  padding: 4px 6px;
-  min-width: 0;
-}
-
 .depth-band-label {
-  font-size: 9.5px;
+  position: relative;
+  z-index: 1;
+  font-size: 9px;
   font-weight: 700;
-  color: #475569;
+  color: #64748b;
   white-space: nowrap;
   flex-shrink: 0;
-}
-
-.depth-band-range {
-  font-size: 8.5px;
-  font-weight: 400;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  min-width: 0;
 }
 
 .depth-cell {
   position: relative;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 4px;
   padding: 4px 6px;
   min-width: 0;
   overflow: hidden;
 }
 
-.depth-cell-tcg {
-  justify-content: flex-end;
-}
-
-.depth-cell-mp {
-  justify-content: flex-start;
-}
-
-.depth-cell-empty {
+.depth-cell-empty .depth-qty,
+.depth-cell-empty .depth-cum-sm {
   opacity: 0.45;
 }
 
@@ -629,6 +605,8 @@ html, body {
 }
 
 .depth-cum-sm {
+  position: relative;
+  z-index: 1;
   font-size: 9.5px;
   font-weight: 400;
   color: var(--text-muted);
@@ -637,7 +615,8 @@ html, body {
 .depth-sub {
   position: relative;
   z-index: 1;
-  font-size: 9px;
+  font-size: 8.5px;
+  font-weight: 500;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
