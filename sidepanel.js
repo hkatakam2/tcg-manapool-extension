@@ -1,4 +1,4 @@
-import { calcManaPoolSealedTotal } from './lib/depth.js';
+import { buildDepthBandsForRanges, calcManaPoolSealedTotal } from './lib/depth.js';
 
 const TEST_TCG_URL =
   'https://www.tcgplayer.com/product/238746/magic-adventures-in-the-forgotten-realms-adventures-in-the-forgotten-realms-collector-booster-pack?Language=English';
@@ -174,6 +174,9 @@ function renderNotSealed(c) {
 }
 
 function fmtCompactRange(minPrice, maxPrice) {
+  if (minPrice == null && typeof maxPrice === 'number' && Number.isFinite(maxPrice)) {
+    return `<$${(maxPrice + 0.01).toFixed(2)}`;
+  }
   if (typeof minPrice !== 'number' || !Number.isFinite(minPrice)) return '—';
   if (maxPrice == null || !Number.isFinite(maxPrice)) {
     return `$${minPrice.toFixed(2)}+`;
@@ -270,33 +273,64 @@ function renderRecentSalesCard(tcgSales, mpSales) {
   `;
 }
 
-function renderDepthCell(band, maxQty, extraClass = '') {
-  const classes = `depth-cell${extraClass ? ` ${extraClass}` : ''}`;
-  if (!band) {
-    return `<div class="${classes} depth-cell-empty"><span class="depth-sub mono">—</span></div>`;
-  }
-  const isEmpty = !band.quantity || band.quantity <= 0;
+function renderDepthCell(band, maxQty, { side, rangeText = '', label = '' }) {
+  const isTcg = side === 'tcg';
+  const classes = `depth-cell ${isTcg ? 'col-divider depth-cell-tcg' : 'depth-cell-mp'}`;
+  const isEmpty = !band || !band.quantity || band.quantity <= 0;
   const pct = isEmpty ? 0 : Math.max(8, Math.round((band.quantity / maxQty) * 100));
-  const rangeText = fmtCompactRange(band.minPrice, band.maxPrice);
+  const qtyHtml = band
+    ? `<span class="depth-qty mono"><strong>${isEmpty ? '0' : band.quantity}</strong> <span class="depth-cum-sm">(${band.cumulativeQty})</span></span>`
+    : `<span class="depth-cum-sm mono">—</span>`;
+  const sideLabelHtml = isTcg
+    ? `<span class="depth-sub mono">${escapeHtml(rangeText)}</span>`
+    : `<span class="depth-band-label">${escapeHtml(label)}</span>`;
 
   return `
     <div class="${classes}${isEmpty ? ' depth-cell-empty' : ''}">
       ${isEmpty ? '' : `<div class="depth-bar" style="width: ${pct}%"></div>`}
-      <span class="depth-qty mono"><strong>${isEmpty ? '0' : band.quantity}</strong> <span class="depth-cum-sm">(${band.cumulativeQty})</span></span>
-      <span class="depth-sub mono" title="${escapeHtml(rangeText)}">${rangeText}</span>
+      ${isTcg ? `${sideLabelHtml}${qtyHtml}` : `${qtyHtml}${sideLabelHtml}`}
     </div>
   `;
 }
 
 function renderDualDepthCard(tcgListings, mpDepth) {
   const tcgBands = Array.isArray(tcgListings?.bands) ? tcgListings.bands : [];
-  const mpBands = Array.isArray(mpDepth?.bands) ? mpDepth.bands : [];
-  if (tcgBands.length === 0 && mpBands.length === 0) return '';
+  const hasTcg = tcgBands.length > 0;
+
+  let displayTcgBands = [];
+  let displayMpBands = [];
+
+  if (hasTcg) {
+    const mpAligned = Array.isArray(mpDepth?.listings)
+      ? buildDepthBandsForRanges(mpDepth.listings, 'landedPrice', tcgBands)
+      : [];
+    if (mpAligned[0]?.key === 'below_low') {
+      displayTcgBands = [
+        {
+          key: 'below_low',
+          label: '< Low',
+          minPrice: mpAligned[0].minPrice,
+          maxPrice: mpAligned[0].maxPrice,
+          quantity: 0,
+          listingCount: 0,
+          cumulativeQty: 0,
+        },
+        ...tcgBands,
+      ];
+    } else {
+      displayTcgBands = tcgBands;
+    }
+    displayMpBands = mpAligned;
+  } else {
+    displayMpBands = Array.isArray(mpDepth?.bands) ? mpDepth.bands : [];
+  }
+
+  if (displayTcgBands.length === 0 && displayMpBands.length === 0) return '';
 
   const maxQty = Math.max(
     1,
-    ...tcgBands.map((b) => b.quantity || 0),
-    ...mpBands.map((b) => b.quantity || 0)
+    ...displayTcgBands.map((b) => b.quantity || 0),
+    ...displayMpBands.map((b) => b.quantity || 0)
   );
   const tcgQtyText = tcgListings
     ? tcgListings.isPartial
@@ -304,7 +338,26 @@ function renderDualDepthCard(tcgListings, mpDepth) {
       : `${tcgListings.totalQuantity}`
     : '—';
   const mpQtyText = mpDepth?.totalQuantity != null ? `${mpDepth.totalQuantity}` : '—';
-  const bandLabels = ['At Low', '+1–5%', '+5–10%', '+10–20%', '+20%+'];
+  const rowCount = Math.max(displayTcgBands.length, displayMpBands.length);
+  const footerNote = hasTcg
+    ? 'TCG bands · both incl. ship (MP: +$9.99 &lt;$60, free ≥$60) · (n) = cum.'
+    : 'MP bands (TCG unavailable) · incl. ship (+$9.99 &lt;$60, free ≥$60) · (n) = cum.';
+
+  const rowsHtml = Array.from({ length: rowCount }, (_, idx) => {
+    const tcgBand = displayTcgBands[idx] || null;
+    const mpBand = displayMpBands[idx] || null;
+    const refBand = tcgBand || mpBand;
+    const label = refBand?.label || '—';
+    const rangeText = fmtCompactRange(refBand?.minPrice, refBand?.maxPrice);
+    const isBelowLow = refBand?.key === 'below_low';
+
+    return `
+      <div class="depth-compare-row${isBelowLow ? ' depth-row-below' : ''}" title="${escapeHtml(`${label}: ${rangeText}`)}">
+        ${renderDepthCell(tcgBand, maxQty, { side: 'tcg', rangeText })}
+        ${renderDepthCell(mpBand, maxQty, { side: 'mp', label })}
+      </div>
+    `;
+  }).join('');
 
   return `
     <details class="card depth-card" open>
@@ -314,26 +367,12 @@ function renderDualDepthCard(tcgListings, mpDepth) {
       </summary>
       <div class="depth-compare-table">
         <div class="depth-compare-header">
-          <span>Band</span>
-          <span class="col-divider">TCGplayer</span>
-          <span>Mana Pool</span>
+          <span class="col-divider"><span>Price</span><span>TCGplayer</span></span>
+          <span><span>Mana Pool</span><span>Band</span></span>
         </div>
-        ${bandLabels
-          .map((fallbackLabel, idx) => {
-            const tcgBand = tcgBands[idx] || null;
-            const mpBand = mpBands[idx] || null;
-            const label = tcgBand?.label || mpBand?.label || fallbackLabel;
-            return `
-              <div class="depth-compare-row">
-                <div class="depth-band-col">${escapeHtml(label)}</div>
-                ${renderDepthCell(tcgBand, maxQty, 'col-divider depth-cell-tcg')}
-                ${renderDepthCell(mpBand, maxQty, 'depth-cell-mp')}
-              </div>
-            `;
-          })
-          .join('')}
+        ${rowsHtml}
       </div>
-      <div class="depth-note">Both incl. ship (MP: +$9.99 &lt;$60, free ≥$60) · (n) = cumulative</div>
+      <div class="depth-note">${footerNote}</div>
     </details>
   `;
 }

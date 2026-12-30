@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildDepthBands,
+  buildDepthBandsForRanges,
   calcManaPoolSealedShipping,
   calcManaPoolSealedTotal,
   unflattenSvelteKitData,
@@ -625,4 +626,106 @@ test('normalizeManaPoolRecentSales enforces EN-only and handles invalid inputs',
   assert.equal(normalizeManaPoolRecentSales([]), null);
   assert.equal(normalizeManaPoolRecentSales(null), null);
 });
+
+test('parseManaPoolDepthPayload retains compact listings with landedPrice for external re-bucketing', () => {
+  const payload = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [
+          { listings: 1 },
+          [2, 5, 8],
+          { priceCents: 3, quantityAvailable: 4, sellerId: 11, country: 12, product: 13 }, 18500, 3,
+          { priceCents: 6, quantityAvailable: 7, sellerId: 14, country: 12, product: 13 }, 19500, 2,
+          { priceCents: 9, quantityAvailable: 10, sellerId: 15, country: 12, product: 13 }, 5500, 1,
+          's1', 'US', { languageId: 16 }, 's2', 's3', 'EN',
+        ],
+      },
+    ],
+  });
+
+  const parsed = parseManaPoolDepthPayload(payload);
+  assert.ok(parsed);
+  assert.deepEqual(parsed.listings, [
+    { price: 55, shippingPrice: 9.99, landedPrice: 64.99, quantity: 1 },
+    { price: 185, shippingPrice: 0, landedPrice: 185, quantity: 3 },
+    { price: 195, shippingPrice: 0, landedPrice: 195, quantity: 2 },
+  ]);
+  assert.equal(parsed.bands.length, 5);
+});
+
+test('buildDepthBandsForRanges buckets into TCG bands and prepends < Low when cheaper listings exist', () => {
+  const tcgBands = buildDepthBands(
+    [
+      { landedPrice: 200.0, quantity: 2 },
+      { landedPrice: 201.5, quantity: 3 },
+      { landedPrice: 208.0, quantity: 4 },
+      { landedPrice: 215.0, quantity: 5 },
+      { landedPrice: 235.0, quantity: 6 },
+      { landedPrice: 260.0, quantity: 10 },
+    ],
+    'landedPrice'
+  );
+
+  const mpListings = [
+    { landedPrice: 185.0, quantity: 3 }, // < Low
+    { landedPrice: 195.0, quantity: 2 }, // < Low
+    { landedPrice: 201.0, quantity: 4 }, // At Low (200.00..202.00)
+    { landedPrice: 212.0, quantity: 2 }, // +5-10% (210.01..220.00)
+    { landedPrice: 230.0, quantity: 5 }, // +10-20% (220.01..240.00)
+  ];
+
+  const aligned = buildDepthBandsForRanges(mpListings, 'landedPrice', tcgBands);
+  assert.equal(aligned.length, 6);
+  assert.deepEqual(
+    aligned.map((b) => ({
+      key: b.key,
+      label: b.label,
+      min: b.minPrice,
+      max: b.maxPrice,
+      qty: b.quantity,
+      lst: b.listingCount,
+      cum: b.cumulativeQty,
+    })),
+    [
+      { key: 'below_low', label: '< Low', min: null, max: 199.99, qty: 5, lst: 2, cum: 5 },
+      { key: 'at_low', label: 'At Low', min: 200, max: 202, qty: 4, lst: 1, cum: 9 },
+      { key: 'plus_5', label: '+1–5%', min: 202.01, max: 210, qty: 0, lst: 0, cum: 9 },
+      { key: 'plus_10', label: '+5–10%', min: 210.01, max: 220, qty: 2, lst: 1, cum: 11 },
+      { key: 'plus_20', label: '+10–20%', min: 220.01, max: 240, qty: 5, lst: 1, cum: 16 },
+      { key: 'over_20', label: '+20%+', min: 240.01, max: null, qty: 0, lst: 0, cum: 16 },
+    ]
+  );
+});
+
+test('buildDepthBandsForRanges omits < Low when no listing is below reference floor and handles boundaries', () => {
+  const refBands = buildDepthBands([{ landedPrice: 100, quantity: 1 }], 'landedPrice');
+  const listings = [
+    { landedPrice: 100.0, quantity: 2 },   // Exact refLow -> At Low (not < Low)
+    { landedPrice: 101.0, quantity: 1 },   // Exact c1 maxPrice -> At Low
+    { landedPrice: 105.0, quantity: 3 },   // Exact c5 maxPrice -> +1-5%
+    { landedPrice: 120.01, quantity: 4 },  // Over c20 -> +20%+
+    { landedPrice: 0, quantity: 10 },      // Invalid price -> ignored
+    { landedPrice: 50, quantity: 0 },      // Zero qty -> ignored
+  ];
+
+  const aligned = buildDepthBandsForRanges(listings, 'landedPrice', refBands);
+  assert.equal(aligned.length, 5);
+  assert.equal(aligned[0].key, 'at_low');
+  assert.equal(aligned[0].quantity, 3);
+  assert.equal(aligned[1].quantity, 3);
+  assert.equal(aligned[2].quantity, 0);
+  assert.equal(aligned[3].quantity, 0);
+  assert.equal(aligned[4].quantity, 4);
+  assert.equal(aligned[4].cumulativeQty, 10);
+
+  // Edge cases
+  assert.deepEqual(buildDepthBandsForRanges(listings, 'landedPrice', []), []);
+  assert.deepEqual(buildDepthBandsForRanges(listings, 'landedPrice', [{ minPrice: 0, maxPrice: 10 }]), []);
+  const emptyAligned = buildDepthBandsForRanges([], 'landedPrice', refBands);
+  assert.equal(emptyAligned.length, 5);
+  assert.equal(emptyAligned[4].cumulativeQty, 0);
+});
+
 

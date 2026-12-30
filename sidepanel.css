@@ -512,7 +512,7 @@ html, body {
 
 .depth-compare-header {
   display: grid;
-  grid-template-columns: 44px 1fr 1fr;
+  grid-template-columns: 1fr 1fr;
   align-items: center;
   font-size: 9px;
   font-weight: 700;
@@ -524,12 +524,16 @@ html, body {
 }
 
 .depth-compare-header > span {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   padding: 3px 6px;
+  white-space: nowrap;
 }
 
 .depth-compare-row {
   display: grid;
-  grid-template-columns: 44px 1fr 1fr;
+  grid-template-columns: 1fr 1fr;
   align-items: stretch;
   border-bottom: 1px solid var(--border);
 }
@@ -538,14 +542,18 @@ html, body {
   border-bottom: none;
 }
 
-.depth-band-col {
-  display: flex;
-  align-items: center;
-  padding: 4px 5px;
-  font-size: 9.5px;
+.depth-compare-row.depth-row-below {
+  background: var(--surface-alt);
+}
+
+.depth-band-label {
+  position: relative;
+  z-index: 1;
+  font-size: 9px;
   font-weight: 700;
-  color: #475569;
+  color: #64748b;
   white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .depth-cell {
@@ -559,7 +567,8 @@ html, body {
   overflow: hidden;
 }
 
-.depth-cell-empty {
+.depth-cell-empty .depth-qty,
+.depth-cell-empty .depth-cum-sm {
   opacity: 0.45;
 }
 
@@ -596,6 +605,8 @@ html, body {
 }
 
 .depth-cum-sm {
+  position: relative;
+  z-index: 1;
   font-size: 9.5px;
   font-weight: 400;
   color: var(--text-muted);
@@ -604,7 +615,8 @@ html, body {
 .depth-sub {
   position: relative;
   z-index: 1;
-  font-size: 9px;
+  font-size: 8.5px;
+  font-weight: 500;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
