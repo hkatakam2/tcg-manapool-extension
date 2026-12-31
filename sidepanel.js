@@ -1,4 +1,10 @@
-import { calcManaPoolSealedTotal } from './lib/depth.js';
+import {
+  DEPTH_BAND_LABELS,
+  MP_CA_TO_US_FREE_SHIPPING_THRESHOLD,
+  MP_US_FREE_SHIPPING_THRESHOLD,
+  MP_US_SEALED_SHIPPING,
+  calcManaPoolSealedTotal,
+} from './lib/depth.js';
 
 const TEST_TCG_URL =
   'https://www.tcgplayer.com/product/238746/magic-adventures-in-the-forgotten-realms-adventures-in-the-forgotten-realms-collector-booster-pack?Language=English';
@@ -239,7 +245,7 @@ function renderRecentSalesCard(tcgSales, mpSales) {
           ? row.quantity > 1
             ? `Item ${fmtMoney(row.price)} + ${fmtMoney(row.shippingPerUnit)}/ea (${fmtMoney(row.orderShipping)} order ship) = ${fmtMoney(row.landedPrice)}`
             : `Item ${fmtMoney(row.price)} + ${fmtMoney(row.orderShipping)} ship = ${fmtMoney(row.landedPrice)}`
-          : `Item ${fmtMoney(row.price)} (Free shipping ≥$60)`;
+          : `Item ${fmtMoney(row.price)} (Free shipping ≥$${MP_US_FREE_SHIPPING_THRESHOLD})`;
       return `
         <div class="sales-col-row mono" title="${escapeHtml(mpTooltip)}">
           <span class="sales-price">${fmtMoney(row.landedPrice)}</span>
@@ -265,7 +271,7 @@ function renderRecentSalesCard(tcgSales, mpSales) {
         ${renderRecentSalesColumn('col-divider', hasTcg, tcgRowsHtml)}
         ${renderRecentSalesColumn('', hasMp, mpRowsHtml)}
       </div>
-      <div class="depth-note">Both incl. ship (MP: +$9.99 &lt;$60, free ≥$60)</div>
+      <div class="depth-note">Both incl. ship (MP: +${fmtMoney(MP_US_SEALED_SHIPPING)} &lt;$${MP_US_FREE_SHIPPING_THRESHOLD}, free ≥$${MP_US_FREE_SHIPPING_THRESHOLD})</div>
     </details>
   `;
 }
@@ -304,7 +310,7 @@ function renderDualDepthCard(tcgListings, mpDepth) {
       : `${tcgListings.totalQuantity}`
     : '—';
   const mpQtyText = mpDepth?.totalQuantity != null ? `${mpDepth.totalQuantity}` : '—';
-  const bandLabels = ['At Low', '+1–5%', '+5–10%', '+10–20%', '+20%+'];
+  const bandLabels = DEPTH_BAND_LABELS;
 
   return `
     <details class="card depth-card" open>
@@ -333,7 +339,7 @@ function renderDualDepthCard(tcgListings, mpDepth) {
           })
           .join('')}
       </div>
-      <div class="depth-note">Both incl. ship (MP: +$9.99 &lt;$60, free ≥$60) · (n) = cumulative</div>
+      <div class="depth-note">Both incl. ship (MP: +${fmtMoney(MP_US_SEALED_SHIPPING)} &lt;$${MP_US_FREE_SHIPPING_THRESHOLD}, free ≥$${MP_US_FREE_SHIPPING_THRESHOLD}) · (n) = cumulative</div>
     </details>
   `;
 }
@@ -341,15 +347,21 @@ function renderDualDepthCard(tcgListings, mpDepth) {
 function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   const tcgListings = tcgDepth?.listings;
   const hasLoadedTcgListings = Boolean(tcgDepth?.listingsLoaded);
-  const tcgLowestTotal = hasLoadedTcgListings
-    ? (tcgListings?.lowestTotalPrice ?? null)
-    : (tcg?.lowestPriceWithShipping ?? tcg?.lowestPrice ?? null);
-  const tcgSubText =
-    tcgLowestTotal == null
-      ? '—'
-      : tcgListings?.topListings?.[0]?.shippingPrice === 0
-        ? 'Free shipping'
-        : 'Incl. shipping';
+  let tcgLowestTotal = null;
+  let tcgSubText = '—';
+  if (hasLoadedTcgListings) {
+    tcgLowestTotal = tcgListings?.lowestTotalPrice ?? null;
+    if (tcgLowestTotal != null) {
+      tcgSubText =
+        tcgListings?.topListings?.[0]?.shippingPrice === 0 ? 'Free shipping' : 'Incl. shipping';
+    }
+  } else if (tcg?.lowestPriceWithShipping != null) {
+    tcgLowestTotal = tcg.lowestPriceWithShipping;
+    tcgSubText = 'Incl. shipping';
+  } else if (tcg?.lowestPrice != null) {
+    tcgLowestTotal = tcg.lowestPrice;
+    tcgSubText = 'Item only (excl. ship)';
+  }
   const tcgQtyText = tcgListings
     ? tcgListings.isPartial
       ? `${tcgListings.totalQuantity}+`
@@ -375,7 +387,8 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   const mpLowestCountry = hasMpDepthLow
     ? (mpDepth.lowestTotalCountry || 'US')
     : (mpFallback?.country || 'US');
-  const mpThreshold = mpLowestCountry === 'CA' ? 200 : 60;
+  const mpThreshold =
+    mpLowestCountry === 'CA' ? MP_CA_TO_US_FREE_SHIPPING_THRESHOLD : MP_US_FREE_SHIPPING_THRESHOLD;
   const mpTitle =
     mpLowestTotal == null
       ? 'No Mana Pool total price available'
