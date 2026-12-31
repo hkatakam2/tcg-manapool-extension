@@ -137,22 +137,10 @@ html, body {
   color: var(--text-muted);
 }
 
-.pill-success {
-  background: var(--success-bg);
-  color: var(--success);
-  border-color: var(--success-border);
-}
-
 .pill-warning {
   background: var(--warning-bg);
   color: var(--warning);
   border-color: var(--warning-border);
-}
-
-.pill-danger {
-  background: var(--danger-bg);
-  color: var(--danger);
-  border-color: var(--danger-border);
 }
 
 /* Main Content */
@@ -172,13 +160,6 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 6px;
-}
-
-.section-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
 }
 
 .section-title {
@@ -243,27 +224,6 @@ html, body {
 
 .btn-compact:hover {
   opacity: 0.9;
-}
-
-.btn-primary {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  width: 100%;
-  padding: 7px 10px;
-  border-radius: 8px;
-  border: none;
-  background: var(--primary);
-  color: var(--primary-fg);
-  font-size: 12px;
-  font-weight: 600;
-  text-decoration: none;
-  cursor: pointer;
-}
-
-.btn-primary:hover {
-  opacity: 0.92;
 }
 
 .btn-secondary {
