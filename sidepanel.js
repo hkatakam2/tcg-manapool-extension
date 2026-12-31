@@ -12,6 +12,7 @@ const TEST_MP_URL = 'https://manapool.com/sealed/afr/collector-booster-pack';
 
 const state = {
   currentUrl: '',
+  windowId: null,
   comparison: null,
   loading: false,
   error: null,
@@ -532,13 +533,23 @@ refreshBtn.addEventListener('click', async () => {
 });
 
 chrome.runtime.onMessage.addListener((message) => {
-  if (message?.type === 'ACTIVE_TAB_CHANGED' && message.url && message.url !== state.currentUrl) {
-    loadForUrl(message.url, false);
+  if (message?.type !== 'ACTIVE_TAB_CHANGED') return;
+  if (state.windowId != null && message.windowId != null && message.windowId !== state.windowId) {
+    return;
+  }
+  const nextUrl = message.url || '';
+  if (nextUrl !== state.currentUrl) {
+    loadForUrl(nextUrl, false);
   }
 });
 
 // Boot
 (async function init() {
+  try {
+    state.windowId = (await chrome.windows?.getCurrent?.())?.id ?? null;
+  } catch {
+    state.windowId = null;
+  }
   const url = await getActiveTabUrl();
   await loadForUrl(url, false);
 })();

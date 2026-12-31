@@ -478,9 +478,9 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   return true; // keep message channel open for async response
 });
 
-function notifyActiveTabChanged(url) {
+function notifyActiveTabChanged(url, windowId = null) {
   chrome.runtime
-    .sendMessage({ type: 'ACTIVE_TAB_CHANGED', url: url || '' })
+    .sendMessage({ type: 'ACTIVE_TAB_CHANGED', url: url || '', windowId: windowId ?? null })
     .catch(() => {
       // Side panel may be closed; ignore missing receiver error
     });
@@ -489,7 +489,7 @@ function notifyActiveTabChanged(url) {
 chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   try {
     const tab = await chrome.tabs.get(tabId);
-    if (tab?.url) notifyActiveTabChanged(tab.url);
+    notifyActiveTabChanged(tab?.url || '', tab?.windowId ?? null);
   } catch {
     // Tab may have closed before query completed
   }
@@ -498,6 +498,6 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
 chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
   if (!tab?.active) return;
   if (changeInfo.url || changeInfo.status === 'complete') {
-    notifyActiveTabChanged(changeInfo.url || tab.url || '');
+    notifyActiveTabChanged(changeInfo.url ?? tab.url ?? '', tab.windowId ?? null);
   }
 });
