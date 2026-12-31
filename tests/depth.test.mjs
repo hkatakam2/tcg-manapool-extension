@@ -6,6 +6,7 @@ import {
   calcManaPoolSealedTotal,
   unflattenSvelteKitData,
   parseManaPoolDepthPayload,
+  parseManaPoolPageData,
   parseManaPoolSealedId,
   normalizeManaPoolRecentSales,
   normalizeTcgplayerListings,
@@ -625,4 +626,70 @@ test('normalizeManaPoolRecentSales enforces EN-only and handles invalid inputs',
   assert.equal(normalizeManaPoolRecentSales([]), null);
   assert.equal(normalizeManaPoolRecentSales(null), null);
 });
+
+test('normalizeTcgplayerListings filters out malformed price <= 0 rows so depth bands still render', () => {
+  const raw = {
+    results: [
+      {
+        totalResults: 4,
+        results: [
+          { price: 0, shippingPrice: 0, quantity: 1, listingType: 'standard' },
+          { price: -5, shippingPrice: 0, quantity: 1, listingType: 'standard' },
+          { price: 42.0, shippingPrice: 0, quantity: 5, listingType: 'standard' },
+          { price: 45.0, shippingPrice: 0, quantity: 3, listingType: 'standard' },
+        ],
+      },
+    ],
+  };
+
+  const out = normalizeTcgplayerListings(raw);
+  assert.ok(out);
+  assert.equal(out.fetchedListings, 2);
+  assert.equal(out.lowestTotalPrice, 42);
+  assert.equal(out.totalQuantity, 8);
+  assert.equal(out.bands.length, 5);
+  assert.equal(out.bands[0].quantity, 5);
+});
+
+test('parseManaPoolPageData returns both depth and sealedMtgjsonId in one pass', () => {
+  const productOnly = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [{ product: 1, listings: 2 }, { id: 3 }, [], '4278c6c0-f7ca-5c8b-abfc-5a4537315a22'],
+      },
+    ],
+  });
+  const parsedEmpty = parseManaPoolPageData(productOnly);
+  assert.equal(parsedEmpty.depth, null);
+  assert.equal(parsedEmpty.sealedMtgjsonId, '4278c6c0-f7ca-5c8b-abfc-5a4537315a22');
+
+  const withListing = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [
+          { product: 1, listings: 2 },
+          { id: 3 },
+          [4],
+          '4278c6c0-f7ca-5c8b-abfc-5a4537315a22',
+          { priceCents: 5, quantityAvailable: 6, sellerId: 7, country: 8, product: 9 },
+          3998,
+          2,
+          's1',
+          'US',
+          { languageId: 10 },
+          'EN',
+        ],
+      },
+    ],
+  });
+  const parsedFull = parseManaPoolPageData(withListing);
+  assert.ok(parsedFull.depth);
+  assert.equal(parsedFull.sealedMtgjsonId, '4278c6c0-f7ca-5c8b-abfc-5a4537315a22');
+  assert.equal(parsedFull.depth.lowestTotalPrice, 49.97);
+});
+
 

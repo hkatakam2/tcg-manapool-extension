@@ -109,26 +109,40 @@ const inflightRequests = {
 };
 
 function configureSidePanel() {
-  if (chrome?.sidePanel?.setPanelBehavior) {
+  if (typeof chrome !== 'undefined' && chrome?.sidePanel?.setPanelBehavior) {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   }
 }
 
-configureSidePanel();
-chrome.runtime.onInstalled.addListener(configureSidePanel);
-chrome.runtime.onStartup.addListener(configureSidePanel);
+if (typeof chrome !== 'undefined' && chrome?.runtime?.onInstalled) {
+  configureSidePanel();
+  chrome.runtime.onInstalled.addListener(configureSidePanel);
+  chrome.runtime.onStartup?.addListener(configureSidePanel);
+}
+
+function isEnglishItem(item) {
+  return !item?.language_id || item.language_id === 'EN';
+}
 
 function rebuildIndexes(items) {
   const byTcgId = new Map();
   const bySlug = new Map();
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
+    const isEn = isEnglishItem(item);
     if (item.tcgplayer_product_id != null) {
-      byTcgId.set(Number(item.tcgplayer_product_id), item);
+      const id = Number(item.tcgplayer_product_id);
+      const existing = byTcgId.get(id);
+      if (!existing || (isEn && !isEnglishItem(existing))) {
+        byTcgId.set(id, item);
+      }
     }
     const slug = normalizeMpSlug(item.url);
     if (slug) {
-      bySlug.set(slug, item);
+      const existing = bySlug.get(slug);
+      if (!existing || (isEn && !isEnglishItem(existing))) {
+        bySlug.set(slug, item);
+      }
     }
   }
   return { byTcgId, bySlug };
@@ -590,17 +604,19 @@ async function getComparison(url, forceRefresh = false) {
   };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.type !== 'GET_COMPARISON') {
-    return false;
-  }
+if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || message.type !== 'GET_COMPARISON') {
+      return false;
+    }
 
-  getComparison(message.url, Boolean(message.forceRefresh))
-    .then((result) => sendResponse({ ok: true, result }))
-    .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
+    getComparison(message.url, Boolean(message.forceRefresh))
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
 
-  return true; // keep message channel open for async response
-});
+    return true; // keep message channel open for async response
+  });
+}
 
 function notifyActiveTabChanged(url, windowId = null) {
   chrome.runtime
@@ -610,18 +626,53 @@ function notifyActiveTabChanged(url, windowId = null) {
     });
 }
 
-chrome.tabs.onActivated.addListener(async ({ tabId }) => {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    notifyActiveTabChanged(tab?.url || '', tab?.windowId ?? null);
-  } catch {
-    // Tab may have closed before query completed
-  }
-});
+if (typeof chrome !== 'undefined' && chrome?.tabs?.onActivated) {
+  chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      notifyActiveTabChanged(tab?.url || '', tab?.windowId ?? null);
+    } catch {
+      // Tab may have closed before query completed
+    }
+  });
+}
 
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-  if (!tab?.active) return;
-  if (changeInfo.url || changeInfo.status === 'complete') {
-    notifyActiveTabChanged(changeInfo.url ?? tab.url ?? '', tab.windowId ?? null);
-  }
-});
+if (typeof chrome !== 'undefined' && chrome?.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    if (!tab?.active) return;
+    if (changeInfo.url || changeInfo.status === 'complete') {
+      notifyActiveTabChanged(changeInfo.url ?? tab.url ?? '', tab.windowId ?? null);
+    }
+  });
+}
+
+function resetCachesForTesting() {
+  catalogState = {
+    fetchedAt: 0,
+    asOf: null,
+    etag: null,
+    items: [],
+    byTcgId: new Map(),
+    bySlug: new Map(),
+  };
+  inflightCatalogPromise = null;
+  tcgCache.clear();
+  mpDepthCache.clear();
+  mpSalesCache.clear();
+  tcgListingsCache.clear();
+  tcgSalesCache.clear();
+  inflightRequests.tcgDetails.clear();
+  inflightRequests.tcgListings.clear();
+  inflightRequests.tcgSales.clear();
+  inflightRequests.mpDepth.clear();
+  inflightRequests.mpSales.clear();
+}
+
+export {
+  TtlCache,
+  rebuildIndexes,
+  ensureManaPoolCatalog,
+  fetchTcgplayerDepth,
+  getComparison,
+  resetCachesForTesting,
+};
