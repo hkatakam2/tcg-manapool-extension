@@ -10,6 +10,11 @@ import {
   normalizeTcgplayerListings,
   normalizeTcgplayerLatestSales,
 } from './lib/depth.js';
+import {
+  buildTcgplayerManageUrl,
+  parseTcgplayerManageHtml,
+  extractManaPoolSellerInventory,
+} from './lib/inventory.js';
 
 const MP_SEALED_URL = 'https://manapool.com/api/v1/prices/sealed';
 const MP_SUPABASE_URL = 'https://sb-api.manapool.com';
@@ -18,6 +23,7 @@ const MP_CACHE_KEY = 'mpSealedCatalog';
 const MP_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const TCG_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DEPTH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const TCG_INVENTORY_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 
 // In-memory indexes & caches (rebuilt lazily when the service worker wakes up)
 let catalogState = {
@@ -34,6 +40,7 @@ const tcgCache = new Map(); // productId -> { fetchedAt, data }
 const mpDepthCache = new Map(); // slug -> { fetchedAt, data }
 const mpSalesCache = new Map(); // sealedMtgjsonId -> { fetchedAt, data }
 const tcgDepthCache = new Map(); // productId -> { fetchedAt, data }
+const tcgInventoryCache = new Map(); // productId -> { fetchedAt, data }
 
 function configureSidePanel() {
   if (chrome?.sidePanel?.setPanelBehavior) {
@@ -240,7 +247,7 @@ async function fetchManaPoolRecentSales(sealedMtgjsonId, forceRefresh = false) {
 }
 
 async function fetchManaPoolDepth(slug, forceRefresh = false) {
-  if (!slug) return { depth: null, sealedMtgjsonId: null };
+  if (!slug) return { depth: null, sealedMtgjsonId: null, sellerInventory: null };
   const cached = mpDepthCache.get(slug);
   if (cached && !forceRefresh && Date.now() - cached.fetchedAt < DEPTH_CACHE_TTL_MS) {
     return cached.data;
@@ -249,31 +256,72 @@ async function fetchManaPoolDepth(slug, forceRefresh = false) {
   try {
     const url = `https://manapool.com/sealed/${slug}/__data.json`;
     const res = await fetch(url, {
+      credentials: 'include',
       headers: { Accept: 'application/json' },
     });
     if (!res.ok) {
-      return { depth: null, sealedMtgjsonId: null };
+      return { depth: null, sealedMtgjsonId: null, sellerInventory: null };
     }
     const text = await res.text();
     const depth = parseManaPoolDepthPayload(text);
     const sealedMtgjsonId = depth?.sealedMtgjsonId || parseManaPoolSealedId(text);
-    const payload = { depth, sealedMtgjsonId };
-    if (depth || sealedMtgjsonId) {
+    const sellerInventory = extractManaPoolSellerInventory(text, depth, sealedMtgjsonId);
+    const payload = { depth, sealedMtgjsonId, sellerInventory };
+    if (depth || sealedMtgjsonId || sellerInventory) {
       mpDepthCache.set(slug, { fetchedAt: Date.now(), data: payload });
     }
     return payload;
   } catch {
-    return { depth: null, sealedMtgjsonId: null };
+    return { depth: null, sealedMtgjsonId: null, sellerInventory: null };
   }
 }
 
 async function fetchManaPoolDepthAndSales(slug, forceRefresh = false) {
-  if (!slug) return { depth: null, recentSales: null };
-  const { depth, sealedMtgjsonId } = await fetchManaPoolDepth(slug, forceRefresh);
+  if (!slug) return { depth: null, recentSales: null, sellerInventory: null };
+  const { depth, sealedMtgjsonId, sellerInventory } = await fetchManaPoolDepth(slug, forceRefresh);
   const recentSales = sealedMtgjsonId
     ? await fetchManaPoolRecentSales(sealedMtgjsonId, forceRefresh)
     : null;
-  return { depth, recentSales };
+  return { depth, recentSales, sellerInventory };
+}
+
+async function fetchTcgplayerSellerInventory(productId, forceRefresh = false) {
+  if (!productId) return null;
+  const cached = tcgInventoryCache.get(productId);
+  if (cached && !forceRefresh && Date.now() - cached.fetchedAt < TCG_INVENTORY_CACHE_TTL_MS) {
+    return cached.data;
+  }
+
+  const manageUrl = buildTcgplayerManageUrl(productId);
+  try {
+    const res = await fetch(manageUrl, {
+      credentials: 'include',
+      redirect: 'follow',
+    });
+
+    if (
+      res.status === 401 ||
+      res.status === 403 ||
+      /\/(?:login|signin|account\/logon)/i.test(res.url || '')
+    ) {
+      const data = { status: 'signed_out', manageUrl };
+      tcgInventoryCache.set(productId, { fetchedAt: Date.now(), data });
+      return data;
+    }
+
+    if (!res.ok) {
+      return { status: 'error', manageUrl };
+    }
+
+    const html = await res.text();
+    const data = parseTcgplayerManageHtml(html, productId);
+    if (data && data.status !== 'error') {
+      tcgInventoryCache.set(productId, { fetchedAt: Date.now(), data });
+    }
+    return data;
+  } catch {
+    return { status: 'error', manageUrl };
+  }
 }
 
 async function fetchTcgplayerDepth(productId, forceRefresh = false) {
@@ -343,9 +391,10 @@ async function getComparison(url, forceRefresh = false) {
   }
 
   if (parsed.site === 'tcgplayer') {
-    const [tcgData, tcgDepthRes, catalog] = await Promise.all([
+    const [tcgData, tcgDepthRes, tcgInvRes, catalog] = await Promise.all([
       fetchTcgplayerDetails(parsed.tcgplayerId, forceRefresh),
       fetchTcgplayerDepth(parsed.tcgplayerId, forceRefresh).catch(() => null),
+      fetchTcgplayerSellerInventory(parsed.tcgplayerId, forceRefresh).catch(() => null),
       ensureManaPoolCatalog(forceRefresh).catch(() => catalogState),
     ]);
 
@@ -358,6 +407,7 @@ async function getComparison(url, forceRefresh = false) {
         manapoolDepth: null,
         manapoolSales: null,
         tcgplayerDepth: null,
+        sellerInventory: null,
         fetchedAt: Date.now(),
       };
     }
@@ -367,7 +417,7 @@ async function getComparison(url, forceRefresh = false) {
     const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : null;
     const mpExtra = mpSlug
       ? await fetchManaPoolDepthAndSales(mpSlug, forceRefresh)
-      : { depth: null, recentSales: null };
+      : { depth: null, recentSales: null, sellerInventory: null };
     const mpFallbackSearchUrl = tcgData?.name
       ? `https://manapool.com/browse_sealed?search=${encodeURIComponent(tcgData.name)}`
       : 'https://manapool.com/browse_sealed';
@@ -383,6 +433,10 @@ async function getComparison(url, forceRefresh = false) {
       manapoolDepth: mpExtra.depth,
       manapoolSales: mpExtra.recentSales,
       tcgplayerDepth: tcgDepthRes,
+      sellerInventory: {
+        tcgplayer: tcgInvRes,
+        manapool: mpExtra.sellerInventory ?? null,
+      },
       fallbackUrls: {
         manapool: mpFallbackSearchUrl,
       },
@@ -405,6 +459,7 @@ async function getComparison(url, forceRefresh = false) {
       manapoolSales: null,
       tcgplayer: null,
       tcgplayerDepth: null,
+      sellerInventory: null,
       fallbackUrls: {
         tcgplayer: buildTcgSearchUrlFromSlug(parsed.slug),
       },
@@ -417,21 +472,25 @@ async function getComparison(url, forceRefresh = false) {
   const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : parsed.slug;
   let tcgData = null;
   let tcgDepth = null;
+  let tcgInv = null;
   let mpDepth = null;
   let mpSales = null;
+  let mpInv = null;
   let tcgError = null;
 
-  const [mpExtraRes, detailsRes, depthRes] = await Promise.allSettled([
+  const [mpExtraRes, detailsRes, depthRes, tcgInvRes] = await Promise.allSettled([
     mpSlug
       ? fetchManaPoolDepthAndSales(mpSlug, forceRefresh)
-      : Promise.resolve({ depth: null, recentSales: null }),
+      : Promise.resolve({ depth: null, recentSales: null, sellerInventory: null }),
     mpData.tcgplayerId ? fetchTcgplayerDetails(mpData.tcgplayerId, forceRefresh) : Promise.resolve(null),
     mpData.tcgplayerId ? fetchTcgplayerDepth(mpData.tcgplayerId, forceRefresh) : Promise.resolve(null),
+    mpData.tcgplayerId ? fetchTcgplayerSellerInventory(mpData.tcgplayerId, forceRefresh) : Promise.resolve(null),
   ]);
 
   if (mpExtraRes.status === 'fulfilled') {
     mpDepth = mpExtraRes.value?.depth ?? null;
     mpSales = mpExtraRes.value?.recentSales ?? null;
+    mpInv = mpExtraRes.value?.sellerInventory ?? null;
   }
 
   if (detailsRes.status === 'fulfilled') {
@@ -442,6 +501,10 @@ async function getComparison(url, forceRefresh = false) {
 
   if (depthRes.status === 'fulfilled') {
     tcgDepth = depthRes.value;
+  }
+
+  if (tcgInvRes.status === 'fulfilled') {
+    tcgInv = tcgInvRes.value;
   }
 
   return {
@@ -455,6 +518,10 @@ async function getComparison(url, forceRefresh = false) {
     manapoolDepth: mpDepth,
     manapoolSales: mpSales,
     tcgplayerDepth: tcgDepth,
+    sellerInventory: {
+      tcgplayer: tcgInv,
+      manapool: mpInv,
+    },
     tcgError,
     fallbackUrls: {
       tcgplayer: mpData.tcgplayerId

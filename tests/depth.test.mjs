@@ -648,9 +648,9 @@ test('parseManaPoolDepthPayload retains compact listings with landedPrice for ex
   const parsed = parseManaPoolDepthPayload(payload);
   assert.ok(parsed);
   assert.deepEqual(parsed.listings, [
-    { price: 55, shippingPrice: 9.99, landedPrice: 64.99, quantity: 1 },
-    { price: 185, shippingPrice: 0, landedPrice: 185, quantity: 3 },
-    { price: 195, shippingPrice: 0, landedPrice: 195, quantity: 2 },
+    { price: 55, shippingPrice: 9.99, landedPrice: 64.99, quantity: 1, sellerId: 's3', country: 'US' },
+    { price: 185, shippingPrice: 0, landedPrice: 185, quantity: 3, sellerId: 's1', country: 'US' },
+    { price: 195, shippingPrice: 0, landedPrice: 195, quantity: 2, sellerId: 's2', country: 'US' },
   ]);
   assert.equal(parsed.bands.length, 5);
 });

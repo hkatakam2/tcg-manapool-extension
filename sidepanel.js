@@ -1,4 +1,5 @@
 import { buildDepthBandsForRanges, calcManaPoolSealedTotal } from './lib/depth.js';
+import { formatMarketDeltaCue } from './lib/inventory.js';
 
 const TEST_TCG_URL =
   'https://www.tcgplayer.com/product/238746/magic-adventures-in-the-forgotten-realms-adventures-in-the-forgotten-realms-collector-booster-pack?Language=English';
@@ -463,6 +464,152 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   `;
 }
 
+function getDisplayedMarketLows(tcg, mp, mpDepth, tcgDepth) {
+  const tcgListings = tcgDepth?.listings;
+  const hasLoadedTcgListings = Boolean(tcgDepth?.listingsLoaded);
+  const tcgLowestTotal = hasLoadedTcgListings
+    ? (tcgListings?.lowestTotalPrice ?? null)
+    : (tcg?.lowestPriceWithShipping ?? tcg?.lowestPrice ?? null);
+
+  const mpFallback =
+    typeof mp?.lowPrice === 'number' && Number.isFinite(mp.lowPrice) && mp.lowPrice > 0
+      ? calcManaPoolSealedTotal(mp.lowPrice, 'US')
+      : null;
+  const mpLowestTotal =
+    mpDepth?.lowestTotalPrice != null
+      ? mpDepth.lowestTotalPrice
+      : (mpFallback?.landedPrice ?? null);
+
+  return { tcgLowestTotal, mpLowestTotal };
+}
+
+function renderMyInventoryColumn(inv, marketLow, extraClass) {
+  const cls = `inv-col${extraClass ? ` ${extraClass}` : ''}`;
+  const manageUrl = inv?.manageUrl || null;
+
+  if (!inv) {
+    return `<div class="${cls}"><div class="inv-state-row"><span class="inv-state-text">—</span></div></div>`;
+  }
+
+  if (inv.status === 'signed_out') {
+    return `
+      <div class="${cls}">
+        <div class="inv-state-row">
+          <span class="inv-state-text">Signed out</span>
+          ${
+            manageUrl
+              ? `<a class="inv-link inv-link-signin" href="${escapeHtml(manageUrl)}" target="_blank" rel="noopener noreferrer">Sign in ↗</a>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  if (inv.status === 'not_listed') {
+    return `
+      <div class="${cls}">
+        <div class="inv-state-row">
+          <span class="inv-state-text">Not listed</span>
+          ${
+            manageUrl
+              ? `<a class="inv-link" href="${escapeHtml(manageUrl)}" target="_blank" rel="noopener noreferrer">Sell ↗</a>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  if (inv.status === 'listed') {
+    const qty = Number.isFinite(inv.quantity) ? inv.quantity : 0;
+    const price = inv.landedPrice ?? inv.price ?? null;
+    const cue = formatMarketDeltaCue(inv.landedPrice, marketLow);
+    const cueHtml = cue
+      ? `<span class="pill ${cue.tone === 'success' ? 'pill-success' : 'pill-muted'} mono inv-cue">${escapeHtml(cue.label)}</span>`
+      : '';
+    const subText =
+      inv.shippingPrice > 0 && typeof inv.price === 'number'
+        ? `${fmtMoney(inv.price)} + ${fmtMoney(inv.shippingPrice)} ship`
+        : 'Free ship';
+    const tooltip =
+      inv.shippingPrice > 0 && typeof inv.price === 'number'
+        ? `${qty} listed · ${fmtMoney(inv.price)} + ${fmtMoney(inv.shippingPrice)} ship = ${fmtMoney(price)}`
+        : `${qty} listed · ${fmtMoney(price)} (Free shipping)`;
+
+    return `
+      <div class="${cls}" title="${escapeHtml(tooltip)}">
+        <div class="inv-top">
+          <div class="inv-main">
+            <span class="inv-qty mono">${qty}<span class="inv-qty-unit">u</span></span>
+            <span class="inv-price mono">${fmtMoney(price)}</span>
+          </div>
+          ${cueHtml}
+        </div>
+        <div class="inv-bottom">
+          <span class="inv-sub">${subText}</span>
+          ${
+            manageUrl
+              ? `<a class="inv-link" href="${escapeHtml(manageUrl)}" target="_blank" rel="noopener noreferrer">Edit ↗</a>`
+              : ''
+          }
+        </div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="${cls}">
+      <div class="inv-state-row">
+        <span class="inv-state-text">—</span>
+        ${
+          manageUrl
+            ? `<a class="inv-link" href="${escapeHtml(manageUrl)}" target="_blank" rel="noopener noreferrer">Manage ↗</a>`
+            : ''
+        }
+      </div>
+    </div>
+  `;
+}
+
+function renderMyInventoryCard(c) {
+  const sellerInv = c.sellerInventory;
+  if (!sellerInv || (!sellerInv.tcgplayer && !sellerInv.manapool)) {
+    return '';
+  }
+
+  const tcgInv = sellerInv.tcgplayer || null;
+  const mpInv = sellerInv.manapool || null;
+  const { tcgLowestTotal, mpLowestTotal } = getDisplayedMarketLows(
+    c.tcgplayer,
+    c.manapool,
+    c.manapoolDepth,
+    c.tcgplayerDepth
+  );
+
+  const tcgUnits = tcgInv?.status === 'listed' ? tcgInv.quantity : 0;
+  const mpUnits = mpInv?.status === 'listed' ? mpInv.quantity : 0;
+  const bothSignedOut = tcgInv?.status === 'signed_out' && mpInv?.status === 'signed_out';
+  const summaryText = bothSignedOut
+    ? 'Sign in'
+    : tcgUnits === 0 && mpUnits === 0
+      ? 'Not listed'
+      : `TCG ${tcgUnits} · MP ${mpUnits}`;
+
+  return `
+    <section class="card inv-card">
+      <div class="inv-header">
+        <span class="section-title">My Inventory</span>
+        <span class="pill pill-muted mono">${summaryText}</span>
+      </div>
+      <div class="inv-split">
+        ${renderMyInventoryColumn(tcgInv, tcgLowestTotal, 'col-divider')}
+        ${renderMyInventoryColumn(mpInv, mpLowestTotal, '')}
+      </div>
+    </section>
+  `;
+}
+
 function renderComparison(c) {
   const tcg = c.tcgplayer;
   const mp = c.manapool;
@@ -515,6 +662,7 @@ function renderComparison(c) {
     ${notices.map((n) => `<div class="notice-box">${n}</div>`).join('')}
 
     ${renderPricesCard(tcg, mp, c.manapoolDepth, c.tcgplayerDepth)}
+    ${renderMyInventoryCard(c)}
     ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales)}
     ${renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth)}
   `;
