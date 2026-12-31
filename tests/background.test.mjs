@@ -1,0 +1,394 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  TtlCache,
+  rebuildIndexes,
+  ensureManaPoolCatalog,
+  fetchTcgplayerDepth,
+  getComparison,
+  resetCachesForTesting,
+} from '../background.js';
+
+function createMockChromeStorage() {
+  const store = {};
+  return {
+    store,
+    storage: {
+      local: {
+        async get(key) {
+          return { [key]: store[key] };
+        },
+        async set(obj) {
+          Object.assign(store, obj);
+        },
+      },
+    },
+  };
+}
+
+function makeJsonResponse(data, { status = 200, headers = {} } = {}) {
+  return new Response(status === 304 ? null : JSON.stringify(data), {
+    status,
+    headers: {
+      'content-type': 'application/json',
+      ...headers,
+    },
+  });
+}
+
+test('rebuildIndexes prefers English entries over non-English duplicates', () => {
+  const enItem = {
+    tcgplayer_product_id: 238746,
+    url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+    language_id: 'EN',
+    name: 'English Pack',
+  };
+  const jpItemAfter = {
+    tcgplayer_product_id: 238746,
+    url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+    language_id: 'JP',
+    name: 'Japanese Pack',
+  };
+  const jpItemBefore = {
+    tcgplayer_product_id: 111111,
+    url: 'https://manapool.com/sealed/dmu/draft-box',
+    language_id: 'JP',
+    name: 'JP First',
+  };
+  const enItemAfter = {
+    tcgplayer_product_id: 111111,
+    url: 'https://manapool.com/sealed/dmu/draft-box',
+    language_id: 'EN',
+    name: 'EN Second',
+  };
+
+  const { byTcgId, bySlug } = rebuildIndexes([enItem, jpItemAfter, jpItemBefore, enItemAfter]);
+  assert.equal(byTcgId.get(238746).name, 'English Pack');
+  assert.equal(bySlug.get('afr/collector-booster-pack').name, 'English Pack');
+  assert.equal(byTcgId.get(111111).name, 'EN Second');
+  assert.equal(bySlug.get('dmu/draft-box').name, 'EN Second');
+});
+
+test('TtlCache expires entries past TTL and evicts oldest entry when full', async () => {
+  const cache = new TtlCache(30, 2);
+  cache.set('a', 1);
+  cache.set('b', 2);
+  assert.equal(cache.get('a'), 1);
+  assert.equal(cache.get('b'), 2);
+
+  // Adding a 3rd entry evicts the oldest ('a')
+  cache.set('c', 3);
+  assert.equal(cache.size, 2);
+  assert.equal(cache.get('a'), undefined);
+  assert.equal(cache.get('b'), 2);
+  assert.equal(cache.get('c'), 3);
+
+  await new Promise((r) => setTimeout(r, 45));
+  assert.equal(cache.get('b'), undefined);
+  assert.equal(cache.size, 1);
+});
+
+test('ensureManaPoolCatalog handles 304 Not Modified and persists to chrome.storage.local', async () => {
+  resetCachesForTesting();
+  const mockChrome = createMockChromeStorage();
+  globalThis.chrome = mockChrome.storage ? { storage: mockChrome.storage } : {};
+
+  let calls = 0;
+  let lastIfNoneMatch = null;
+  globalThis.fetch = async (_url, opts = {}) => {
+    calls += 1;
+    lastIfNoneMatch = opts.headers?.['If-None-Match'] ?? null;
+    if (calls === 1) {
+      return makeJsonResponse(
+        {
+          meta: { as_of: '2026-12-31T00:00:00Z' },
+          data: [
+            {
+              tcgplayer_product_id: 238746,
+              url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+              low_price: 3998,
+              price_market: 4200,
+              available_quantity: 5,
+            },
+          ],
+        },
+        { headers: { etag: '"etag-v1"' } }
+      );
+    }
+    return new Response(null, { status: 304 });
+  };
+
+  const first = await ensureManaPoolCatalog(false);
+  assert.equal(calls, 1);
+  assert.equal(first.etag, '"etag-v1"');
+  assert.equal(first.items.length, 1);
+  assert.ok(mockChrome.store.mpSealedCatalog);
+
+  // Expire cached timestamp to force a revalidation request with If-None-Match
+  resetCachesForTesting();
+  mockChrome.store.mpSealedCatalog.fetchedAt = 0;
+
+  const second = await ensureManaPoolCatalog(false);
+  assert.equal(calls, 2);
+  assert.equal(lastIfNoneMatch, '"etag-v1"');
+  assert.equal(second.items.length, 1);
+  assert.ok(second.fetchedAt > 0);
+});
+
+test('fetchTcgplayerDepth caches listings and latestSales independently', async () => {
+  resetCachesForTesting();
+  let listingsCalls = 0;
+  let salesCalls = 0;
+
+  globalThis.fetch = async (url) => {
+    if (String(url).includes('/listings')) {
+      listingsCalls += 1;
+      return makeJsonResponse({
+        results: [
+          {
+            totalResults: 1,
+            results: [{ price: 42, shippingPrice: 0, quantity: 3, listingType: 'standard' }],
+          },
+        ],
+      });
+    }
+    if (String(url).includes('/latestsales')) {
+      salesCalls += 1;
+      if (salesCalls === 1) {
+        return new Response('err', { status: 500 });
+      }
+      return makeJsonResponse({
+        data: [{ purchasePrice: 43, shippingPrice: 0, quantity: 1, orderDate: '2026-12-30T00:00:00Z' }],
+      });
+    }
+    throw new Error(`Unexpected URL: ${url}`);
+  };
+
+  const first = await fetchTcgplayerDepth(238746, false);
+  assert.equal(first.listingsLoaded, true);
+  assert.equal(first.listings.lowestTotalPrice, 42);
+  assert.equal(first.latestSales, null);
+  assert.equal(listingsCalls, 1);
+  assert.equal(salesCalls, 1);
+
+  // Second call should reuse cached listings AND retry failed latestsales
+  const second = await fetchTcgplayerDepth(238746, false);
+  assert.equal(second.listingsLoaded, true);
+  assert.equal(second.latestSales.lastSalePrice, 43);
+  assert.equal(listingsCalls, 1);
+  assert.equal(salesCalls, 2);
+});
+
+test('getComparison degrades gracefully when TCGplayer details returns HTTP 500', async () => {
+  resetCachesForTesting();
+  globalThis.chrome = { storage: createMockChromeStorage().storage };
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api/v1/prices/sealed')) {
+      return makeJsonResponse({
+        data: [
+          {
+            tcgplayer_product_id: 238746,
+            url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+            name: 'AFR Collector Booster Pack',
+            low_price: 3998,
+            price_market: 4200,
+            available_quantity: 5,
+          },
+        ],
+      });
+    }
+    if (u.includes('/v2/product/238746/details')) {
+      return new Response('Server error', { status: 500 });
+    }
+    if (u.includes('/v1/product/238746/listings')) {
+      return makeJsonResponse({
+        results: [
+          {
+            totalResults: 1,
+            results: [{ price: 42, shippingPrice: 0, quantity: 3, listingType: 'standard' }],
+          },
+        ],
+      });
+    }
+    if (u.includes('/v2/product/238746/latestsales')) {
+      return makeJsonResponse({ data: [] });
+    }
+    if (u.includes('store.tcgplayer.com/admin/product/manage/')) {
+      return new Response('Unauthorized', { status: 401 });
+    }
+    if (u.includes('/__data.json')) {
+      return new Response('', { status: 404 });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  const result = await getComparison('https://www.tcgplayer.com/product/238746/test', false);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.tcgplayer, null);
+  assert.match(result.tcgError, /HTTP 500/);
+  assert.equal(result.manapool.lowPrice, 39.98);
+  assert.equal(result.tcgplayerDepth.listings.lowestTotalPrice, 42);
+  assert.equal(result.sellerInventory.tcgplayer.status, 'signed_out');
+});
+
+test('getComparison still fetches Mana Pool sales when product is mp_not_in_export', async () => {
+  resetCachesForTesting();
+  globalThis.chrome = { storage: createMockChromeStorage().storage };
+
+  const ndjson = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [{ product: 1, listings: 2 }, { id: 3 }, [], '4278c6c0-f7ca-5c8b-abfc-5a4537315a22'],
+      },
+    ],
+  });
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api/v1/prices/sealed')) {
+      return makeJsonResponse({ data: [] });
+    }
+    if (u.includes('/sealed/afr/oos-bundle/__data.json')) {
+      return new Response(ndjson, { status: 200 });
+    }
+    if (u.includes('recent_sales_sealed')) {
+      return makeJsonResponse([
+        { id: '1', created_at: '2026-12-29T00:00:00Z', price: 5000, quantity: 1, language_id: 'EN' },
+      ]);
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  const result = await getComparison('https://manapool.com/sealed/afr/oos-bundle', false);
+  assert.equal(result.status, 'mp_not_in_export');
+  assert.equal(result.manapoolDepth, null);
+  assert.ok(result.manapoolSales);
+  assert.equal(result.manapoolSales.count, 1);
+  assert.equal(result.manapoolSales.lastSalePrice, 59.99);
+  assert.equal(result.sellerInventory.tcgplayer, null);
+  assert.equal(result.sellerInventory.manapool.status, 'signed_out');
+});
+
+test('getComparison populates sellerInventory for both TCGplayer and Mana Pool', async () => {
+  resetCachesForTesting();
+  globalThis.chrome = { storage: createMockChromeStorage().storage };
+
+  const tcgManageHtml = `
+    <html><body><script>
+      var config = {
+        'pricing-settings': {
+          isStaged: false,
+          searchResults: ${JSON.stringify([
+            {
+              ProductId: 238746,
+              ConditionName: 'Unopened',
+              Quantity: 11,
+              PendingQuantity: 0,
+              Price: 12.6,
+              ShippingPrice: 0,
+              SellerHasLowestPrice: false,
+              IsCustomListing: false,
+            },
+          ])},
+          returnUrl: '/admin/product/catalog'
+        }
+      };
+    </script></body></html>
+  `;
+  const mpDataJson = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [
+          { session: 1, user: 2 },
+          { access_token: 3, user: 2 },
+          { id: 4, user_metadata: 5 },
+          'synthetic-token',
+          'seller-me',
+          { is_seller: true },
+        ],
+      },
+      {
+        type: 'data',
+        data: [
+          { product: 1, listings: 2 },
+          { id: 3 },
+          [4],
+          '4278c6c0-f7ca-5c8b-abfc-5a4537315a22',
+          { priceCents: 5, quantityAvailable: 6, sellerId: 7, country: 8, product: 9 },
+          1000,
+          4,
+          'seller-me',
+          'US',
+          { languageId: 10 },
+          'EN',
+        ],
+      },
+    ],
+  });
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api/v1/prices/sealed')) {
+      return makeJsonResponse({
+        data: [
+          {
+            tcgplayer_product_id: 238746,
+            url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+            name: 'AFR Collector Booster Pack',
+            low_price: 1000,
+            price_market: 1200,
+            available_quantity: 4,
+          },
+        ],
+      });
+    }
+    if (u.includes('/v2/product/238746/details')) {
+      return makeJsonResponse({
+        productId: 238746,
+        productName: 'AFR Collector Booster Pack',
+        sealed: true,
+        lowestPrice: 12.6,
+        lowestPriceWithShipping: 12.6,
+        marketPrice: 13.0,
+      });
+    }
+    if (u.includes('/v1/product/238746/listings')) {
+      return makeJsonResponse({
+        results: [
+          {
+            totalResults: 1,
+            results: [{ price: 12.6, shippingPrice: 0, quantity: 11, listingType: 'standard' }],
+          },
+        ],
+      });
+    }
+    if (u.includes('/v2/product/238746/latestsales')) {
+      return makeJsonResponse({ data: [] });
+    }
+    if (u.includes('store.tcgplayer.com/admin/product/manage/238746')) {
+      return new Response(tcgManageHtml, { status: 200, headers: { 'content-type': 'text/html' } });
+    }
+    if (u.includes('/sealed/afr/collector-booster-pack/__data.json')) {
+      return new Response(mpDataJson, { status: 200 });
+    }
+    if (u.includes('recent_sales_sealed')) {
+      return makeJsonResponse([]);
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  const result = await getComparison('https://www.tcgplayer.com/product/238746/test', false);
+  assert.equal(result.status, 'ok');
+  assert.equal(result.sellerInventory.tcgplayer.status, 'listed');
+  assert.equal(result.sellerInventory.tcgplayer.quantity, 11);
+  assert.equal(result.sellerInventory.tcgplayer.landedPrice, 12.6);
+  assert.equal(result.sellerInventory.manapool.status, 'listed');
+  assert.equal(result.sellerInventory.manapool.quantity, 4);
+  assert.equal(result.sellerInventory.manapool.landedPrice, 19.99);
+});

@@ -4,8 +4,7 @@ import {
   buildTcgSearchUrlFromSlug,
 } from './lib/urls.js';
 import {
-  parseManaPoolDepthPayload,
-  parseManaPoolSealedId,
+  parseManaPoolPageData,
   normalizeManaPoolRecentSales,
   normalizeTcgplayerListings,
   normalizeTcgplayerLatestSales,
@@ -24,6 +23,71 @@ const MP_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const TCG_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DEPTH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const TCG_INVENTORY_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
+const FETCH_TIMEOUT_MS = 10_000; // 10 seconds
+const DEFAULT_CACHE_MAX_ENTRIES = 100;
+
+class TtlCache {
+  constructor(ttlMs, maxEntries = DEFAULT_CACHE_MAX_ENTRIES) {
+    this.ttlMs = ttlMs;
+    this.maxEntries = maxEntries;
+    this.map = new Map();
+  }
+
+  get(key) {
+    const entry = this.map.get(key);
+    if (!entry) return undefined;
+    if (Date.now() - entry.fetchedAt >= this.ttlMs) {
+      this.map.delete(key);
+      return undefined;
+    }
+    return entry.data;
+  }
+
+  has(key) {
+    return this.get(key) !== undefined;
+  }
+
+  set(key, data) {
+    if (this.map.has(key)) {
+      this.map.delete(key);
+    }
+    while (this.map.size >= this.maxEntries) {
+      const oldestKey = this.map.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.map.delete(oldestKey);
+    }
+    this.map.set(key, { fetchedAt: Date.now(), data });
+  }
+
+  clear() {
+    this.map.clear();
+  }
+
+  get size() {
+    return this.map.size;
+  }
+}
+
+async function fetchWithTimeout(url, options = {}) {
+  const signal =
+    options.signal ??
+    (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(FETCH_TIMEOUT_MS)
+      : undefined);
+  return fetch(url, signal ? { ...options, signal } : options);
+}
+
+function dedupeInflight(inflightMap, key, fn) {
+  const existing = inflightMap.get(key);
+  if (existing) return existing;
+  const promise = Promise.resolve()
+    .then(fn)
+    .finally(() => {
+      inflightMap.delete(key);
+    });
+  inflightMap.set(key, promise);
+  return promise;
+}
 
 // In-memory indexes & caches (rebuilt lazily when the service worker wakes up)
 let catalogState = {
@@ -36,33 +100,57 @@ let catalogState = {
 };
 
 let inflightCatalogPromise = null;
-const tcgCache = new Map(); // productId -> { fetchedAt, data }
-const mpDepthCache = new Map(); // slug -> { fetchedAt, data }
-const mpSalesCache = new Map(); // sealedMtgjsonId -> { fetchedAt, data }
-const tcgDepthCache = new Map(); // productId -> { fetchedAt, data }
-const tcgInventoryCache = new Map(); // productId -> { fetchedAt, data }
+const tcgCache = new TtlCache(TCG_CACHE_TTL_MS); // productId -> normalized details
+const mpDepthCache = new TtlCache(DEPTH_CACHE_TTL_MS); // slug -> { depth, sealedMtgjsonId, sellerInventory }
+const mpSalesCache = new TtlCache(DEPTH_CACHE_TTL_MS); // sealedMtgjsonId -> normalized sales
+const tcgListingsCache = new TtlCache(DEPTH_CACHE_TTL_MS); // productId -> normalized listings (or null if empty)
+const tcgSalesCache = new TtlCache(DEPTH_CACHE_TTL_MS); // productId -> normalized latest sales
+const tcgInventoryCache = new TtlCache(TCG_INVENTORY_CACHE_TTL_MS); // productId -> seller inventory state
+
+const inflightRequests = {
+  tcgDetails: new Map(),
+  tcgListings: new Map(),
+  tcgSales: new Map(),
+  tcgInventory: new Map(),
+  mpDepth: new Map(),
+  mpSales: new Map(),
+};
 
 function configureSidePanel() {
-  if (chrome?.sidePanel?.setPanelBehavior) {
+  if (typeof chrome !== 'undefined' && chrome?.sidePanel?.setPanelBehavior) {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   }
 }
 
-configureSidePanel();
-chrome.runtime.onInstalled.addListener(configureSidePanel);
-chrome.runtime.onStartup.addListener(configureSidePanel);
+if (typeof chrome !== 'undefined' && chrome?.runtime?.onInstalled) {
+  configureSidePanel();
+  chrome.runtime.onInstalled.addListener(configureSidePanel);
+  chrome.runtime.onStartup?.addListener(configureSidePanel);
+}
+
+function isEnglishItem(item) {
+  return !item?.language_id || item.language_id === 'EN';
+}
 
 function rebuildIndexes(items) {
   const byTcgId = new Map();
   const bySlug = new Map();
   for (const item of items) {
     if (!item || typeof item !== 'object') continue;
+    const isEn = isEnglishItem(item);
     if (item.tcgplayer_product_id != null) {
-      byTcgId.set(Number(item.tcgplayer_product_id), item);
+      const id = Number(item.tcgplayer_product_id);
+      const existing = byTcgId.get(id);
+      if (!existing || (isEn && !isEnglishItem(existing))) {
+        byTcgId.set(id, item);
+      }
     }
     const slug = normalizeMpSlug(item.url);
     if (slug) {
-      bySlug.set(slug, item);
+      const existing = bySlug.get(slug);
+      if (!existing || (isEn && !isEnglishItem(existing))) {
+        bySlug.set(slug, item);
+      }
     }
   }
   return { byTcgId, bySlug };
@@ -111,7 +199,7 @@ async function ensureManaPoolCatalog(forceRefresh = false) {
         headers['If-None-Match'] = catalogState.etag;
       }
 
-      const res = await fetch(MP_SEALED_URL, { headers });
+      const res = await fetchWithTimeout(MP_SEALED_URL, { headers });
 
       if (res.status === 304 && catalogState.items.length > 0) {
         catalogState.fetchedAt = Date.now();
@@ -195,85 +283,90 @@ function normalizeTcgplayerDetails(d) {
 }
 
 async function fetchTcgplayerDetails(productId, forceRefresh = false) {
-  const cached = tcgCache.get(productId);
-  if (cached && !forceRefresh && Date.now() - cached.fetchedAt < TCG_CACHE_TTL_MS) {
-    return cached.data;
+  if (!forceRefresh) {
+    const cached = tcgCache.get(productId);
+    if (cached !== undefined) return cached;
   }
 
-  const url = `https://mp-search-api.tcgplayer.com/v2/product/${productId}/details`;
-  const res = await fetch(url, {
-    headers: { Accept: 'application/json' },
+  return dedupeInflight(inflightRequests.tcgDetails, productId, async () => {
+    const url = `https://mp-search-api.tcgplayer.com/v2/product/${productId}/details`;
+    const res = await fetchWithTimeout(url, {
+      headers: { Accept: 'application/json' },
+    });
+
+    if (!res.ok) {
+      throw new Error(`TCGplayer API returned HTTP ${res.status}`);
+    }
+
+    const raw = await res.json();
+    const normalized = normalizeTcgplayerDetails(raw);
+    tcgCache.set(productId, normalized);
+    return normalized;
   });
-
-  if (!res.ok) {
-    throw new Error(`TCGplayer API returned HTTP ${res.status}`);
-  }
-
-  const raw = await res.json();
-  const normalized = normalizeTcgplayerDetails(raw);
-  tcgCache.set(productId, { fetchedAt: Date.now(), data: normalized });
-  return normalized;
 }
 
 async function fetchManaPoolRecentSales(sealedMtgjsonId, forceRefresh = false) {
   if (!sealedMtgjsonId) return null;
-  const cached = mpSalesCache.get(sealedMtgjsonId);
-  if (cached && !forceRefresh && Date.now() - cached.fetchedAt < DEPTH_CACHE_TTL_MS) {
-    return cached.data;
+  if (!forceRefresh) {
+    const cached = mpSalesCache.get(sealedMtgjsonId);
+    if (cached !== undefined) return cached;
   }
 
-  try {
-    const url =
-      `${MP_SUPABASE_URL}/rest/v1/recent_sales_sealed` +
-      `?select=id,created_at,price,quantity,language_id` +
-      `&sealed_mtgjson_id=eq.${encodeURIComponent(sealedMtgjsonId)}` +
-      `&order=created_at.desc&limit=20`;
-    const res = await fetch(url, {
-      headers: {
-        apikey: MP_SUPABASE_ANON_KEY,
-        'Accept-Profile': 'views',
-        Accept: 'application/json',
-      },
-    });
-    if (!res.ok) {
+  return dedupeInflight(inflightRequests.mpSales, sealedMtgjsonId, async () => {
+    try {
+      const url =
+        `${MP_SUPABASE_URL}/rest/v1/recent_sales_sealed` +
+        `?select=id,created_at,price,quantity,language_id` +
+        `&sealed_mtgjson_id=eq.${encodeURIComponent(sealedMtgjsonId)}` +
+        `&order=created_at.desc&limit=20`;
+      const res = await fetchWithTimeout(url, {
+        headers: {
+          apikey: MP_SUPABASE_ANON_KEY,
+          'Accept-Profile': 'views',
+          Accept: 'application/json',
+        },
+      });
+      if (!res.ok) {
+        return null;
+      }
+      const normalized = normalizeManaPoolRecentSales(await res.json());
+      mpSalesCache.set(sealedMtgjsonId, normalized);
+      return normalized;
+    } catch {
       return null;
     }
-    const normalized = normalizeManaPoolRecentSales(await res.json());
-    mpSalesCache.set(sealedMtgjsonId, { fetchedAt: Date.now(), data: normalized });
-    return normalized;
-  } catch {
-    return null;
-  }
+  });
 }
 
 async function fetchManaPoolDepth(slug, forceRefresh = false) {
   if (!slug) return { depth: null, sealedMtgjsonId: null, sellerInventory: null };
-  const cached = mpDepthCache.get(slug);
-  if (cached && !forceRefresh && Date.now() - cached.fetchedAt < DEPTH_CACHE_TTL_MS) {
-    return cached.data;
+  if (!forceRefresh) {
+    const cached = mpDepthCache.get(slug);
+    if (cached !== undefined) return cached;
   }
 
-  try {
-    const url = `https://manapool.com/sealed/${slug}/__data.json`;
-    const res = await fetch(url, {
-      credentials: 'include',
-      headers: { Accept: 'application/json' },
-    });
-    if (!res.ok) {
+  return dedupeInflight(inflightRequests.mpDepth, slug, async () => {
+    try {
+      const url = `https://manapool.com/sealed/${slug}/__data.json`;
+      const res = await fetchWithTimeout(url, {
+        credentials: 'include',
+        headers: { Accept: 'application/json' },
+      });
+      if (!res.ok) {
+        return { depth: null, sealedMtgjsonId: null, sellerInventory: null };
+      }
+      const text = await res.text();
+      const { depth, sealedMtgjsonId } = parseManaPoolPageData(text);
+      const sellerInventory = extractManaPoolSellerInventory(text, depth, sealedMtgjsonId);
+      const payload = { depth, sealedMtgjsonId, sellerInventory };
+      if (depth || sealedMtgjsonId || sellerInventory) {
+        mpDepthCache.set(slug, payload);
+      }
+      return payload;
+    } catch {
       return { depth: null, sealedMtgjsonId: null, sellerInventory: null };
     }
-    const text = await res.text();
-    const depth = parseManaPoolDepthPayload(text);
-    const sealedMtgjsonId = depth?.sealedMtgjsonId || parseManaPoolSealedId(text);
-    const sellerInventory = extractManaPoolSellerInventory(text, depth, sealedMtgjsonId);
-    const payload = { depth, sealedMtgjsonId, sellerInventory };
-    if (depth || sealedMtgjsonId || sellerInventory) {
-      mpDepthCache.set(slug, { fetchedAt: Date.now(), data: payload });
-    }
-    return payload;
-  } catch {
-    return { depth: null, sealedMtgjsonId: null, sellerInventory: null };
-  }
+  });
 }
 
 async function fetchManaPoolDepthAndSales(slug, forceRefresh = false) {
@@ -287,101 +380,123 @@ async function fetchManaPoolDepthAndSales(slug, forceRefresh = false) {
 
 async function fetchTcgplayerSellerInventory(productId, forceRefresh = false) {
   if (!productId) return null;
-  const cached = tcgInventoryCache.get(productId);
-  if (cached && !forceRefresh && Date.now() - cached.fetchedAt < TCG_INVENTORY_CACHE_TTL_MS) {
-    return cached.data;
+  if (!forceRefresh) {
+    const cached = tcgInventoryCache.get(productId);
+    if (cached !== undefined) return cached;
   }
 
-  const manageUrl = buildTcgplayerManageUrl(productId);
-  try {
-    const res = await fetch(manageUrl, {
-      credentials: 'include',
-      redirect: 'follow',
-    });
+  return dedupeInflight(inflightRequests.tcgInventory, productId, async () => {
+    const manageUrl = buildTcgplayerManageUrl(productId);
+    try {
+      const res = await fetchWithTimeout(manageUrl, {
+        credentials: 'include',
+        redirect: 'follow',
+      });
 
-    if (
-      res.status === 401 ||
-      res.status === 403 ||
-      /\/(?:login|signin|account\/logon)/i.test(res.url || '')
-    ) {
-      const data = { status: 'signed_out', manageUrl };
-      tcgInventoryCache.set(productId, { fetchedAt: Date.now(), data });
+      if (
+        res.status === 401 ||
+        res.status === 403 ||
+        /\/(?:login|signin|account\/logon)/i.test(res.url || '')
+      ) {
+        const data = { status: 'signed_out', manageUrl };
+        tcgInventoryCache.set(productId, data);
+        return data;
+      }
+
+      if (!res.ok) {
+        return { status: 'error', manageUrl };
+      }
+
+      const html = await res.text();
+      const data = parseTcgplayerManageHtml(html, productId);
+      if (data && data.status !== 'error') {
+        tcgInventoryCache.set(productId, data);
+      }
       return data;
-    }
-
-    if (!res.ok) {
+    } catch {
       return { status: 'error', manageUrl };
     }
+  });
+}
 
-    const html = await res.text();
-    const data = parseTcgplayerManageHtml(html, productId);
-    if (data && data.status !== 'error') {
-      tcgInventoryCache.set(productId, { fetchedAt: Date.now(), data });
-    }
-    return data;
-  } catch {
-    return { status: 'error', manageUrl };
+async function fetchTcgplayerListings(productId, forceRefresh = false) {
+  if (!forceRefresh && tcgListingsCache.has(productId)) {
+    return { loaded: true, data: tcgListingsCache.get(productId) };
   }
+
+  return dedupeInflight(inflightRequests.tcgListings, productId, async () => {
+    try {
+      const res = await fetchWithTimeout(
+        `https://mp-search-api.tcgplayer.com/v1/product/${productId}/listings`,
+        {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            filters: { term: { sellerStatus: 'Live', channelId: 0, listingType: 'standard' } },
+            from: 0,
+            size: 50,
+            sort: { field: 'price+shipping', order: 'asc' },
+          }),
+        }
+      );
+      if (!res.ok) return { loaded: false, data: null };
+      const data = normalizeTcgplayerListings(await res.json());
+      tcgListingsCache.set(productId, data);
+      return { loaded: true, data };
+    } catch {
+      return { loaded: false, data: null };
+    }
+  });
+}
+
+async function fetchTcgplayerLatestSales(productId, forceRefresh = false) {
+  if (!forceRefresh && tcgSalesCache.has(productId)) {
+    return tcgSalesCache.get(productId);
+  }
+
+  return dedupeInflight(inflightRequests.tcgSales, productId, async () => {
+    try {
+      const res = await fetchWithTimeout(
+        `https://mpapi.tcgplayer.com/v2/product/${productId}/latestsales`,
+        {
+          method: 'POST',
+          headers: {
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            listingType: 'ListingWithoutPhotos',
+            offset: 0,
+            limit: 20,
+          }),
+        }
+      );
+      if (!res.ok) return null;
+      const data = normalizeTcgplayerLatestSales(await res.json());
+      tcgSalesCache.set(productId, data);
+      return data;
+    } catch {
+      return null;
+    }
+  });
 }
 
 async function fetchTcgplayerDepth(productId, forceRefresh = false) {
   if (!productId) return { listings: null, listingsLoaded: false, latestSales: null };
-  const cached = tcgDepthCache.get(productId);
-  if (cached && !forceRefresh && Date.now() - cached.fetchedAt < DEPTH_CACHE_TTL_MS) {
-    return cached.data;
-  }
 
-  const listingsPromise = fetch(
-    `https://mp-search-api.tcgplayer.com/v1/product/${productId}/listings`,
-    {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        filters: { term: { sellerStatus: 'Live', channelId: 0, listingType: 'standard' } },
-        from: 0,
-        size: 50,
-        sort: { field: 'price+shipping', order: 'asc' },
-      }),
-    }
-  ).then(async (res) => {
-    if (!res.ok) return { loaded: false, data: null };
-    return { loaded: true, data: normalizeTcgplayerListings(await res.json()) };
-  });
+  const [listingsRes, salesRes] = await Promise.allSettled([
+    fetchTcgplayerListings(productId, forceRefresh),
+    fetchTcgplayerLatestSales(productId, forceRefresh),
+  ]);
 
-  const salesPromise = fetch(
-    `https://mpapi.tcgplayer.com/v2/product/${productId}/latestsales`,
-    {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        listingType: 'ListingWithoutPhotos',
-        offset: 0,
-        limit: 20,
-      }),
-    }
-  ).then(async (res) => {
-    if (!res.ok) return null;
-    return normalizeTcgplayerLatestSales(await res.json());
-  });
-
-  const [listingsRes, salesRes] = await Promise.allSettled([listingsPromise, salesPromise]);
   const listingsPayload = listingsRes.status === 'fulfilled' ? listingsRes.value : null;
   const listingsLoaded = Boolean(listingsPayload?.loaded);
   const listings = listingsPayload?.data ?? null;
   const latestSales = salesRes.status === 'fulfilled' ? salesRes.value : null;
-  const data = { listings, listingsLoaded, latestSales };
-
-  if (listingsLoaded || latestSales) {
-    tcgDepthCache.set(productId, { fetchedAt: Date.now(), data });
-  }
-
-  return data;
+  return { listings, listingsLoaded, latestSales };
 }
 
 async function getComparison(url, forceRefresh = false) {
@@ -391,12 +506,43 @@ async function getComparison(url, forceRefresh = false) {
   }
 
   if (parsed.site === 'tcgplayer') {
-    const [tcgData, tcgDepthRes, tcgInvRes, catalog] = await Promise.all([
-      fetchTcgplayerDetails(parsed.tcgplayerId, forceRefresh),
+    let tcgError = null;
+    let catalogError = null;
+
+    // Kick off Mana Pool depth & sales immediately once catalog resolves,
+    // without waiting for TCGplayer API calls to finish.
+    const mpBundlePromise = ensureManaPoolCatalog(forceRefresh)
+      .catch((err) => {
+        catalogError = err;
+        return catalogState;
+      })
+      .then(async (catalog) => {
+        const mpRaw = catalog.byTcgId.get(parsed.tcgplayerId) || null;
+        const mpData = normalizeManaPoolItem(mpRaw);
+        const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : null;
+        const mpExtra = mpSlug
+          ? await fetchManaPoolDepthAndSales(mpSlug, forceRefresh)
+          : { depth: null, recentSales: null, sellerInventory: null };
+        return { catalog, mpData, mpExtra };
+      });
+
+    const [tcgData, tcgDepthRes, tcgInvRes, mpBundle] = await Promise.all([
+      fetchTcgplayerDetails(parsed.tcgplayerId, forceRefresh).catch((err) => {
+        tcgError = err?.message || 'Failed to fetch TCGplayer details';
+        return null;
+      }),
       fetchTcgplayerDepth(parsed.tcgplayerId, forceRefresh).catch(() => null),
       fetchTcgplayerSellerInventory(parsed.tcgplayerId, forceRefresh).catch(() => null),
-      ensureManaPoolCatalog(forceRefresh).catch(() => catalogState),
+      mpBundlePromise,
     ]);
+
+    const { catalog, mpData, mpExtra } = mpBundle;
+    const hasTcgDepth = Boolean(tcgDepthRes?.listingsLoaded || tcgDepthRes?.latestSales);
+    const hasMpData = Boolean(mpData || mpExtra.depth || mpExtra.recentSales);
+
+    if (!tcgData && !hasTcgDepth && !hasMpData) {
+      throw new Error(tcgError || catalogError?.message || 'Failed to load price data');
+    }
 
     if (tcgData && tcgData.sealed === false) {
       return {
@@ -412,12 +558,6 @@ async function getComparison(url, forceRefresh = false) {
       };
     }
 
-    const mpRaw = catalog.byTcgId.get(parsed.tcgplayerId) || null;
-    const mpData = normalizeManaPoolItem(mpRaw);
-    const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : null;
-    const mpExtra = mpSlug
-      ? await fetchManaPoolDepthAndSales(mpSlug, forceRefresh)
-      : { depth: null, recentSales: null, sellerInventory: null };
     const mpFallbackSearchUrl = tcgData?.name
       ? `https://manapool.com/browse_sealed?search=${encodeURIComponent(tcgData.name)}`
       : 'https://manapool.com/browse_sealed';
@@ -437,6 +577,7 @@ async function getComparison(url, forceRefresh = false) {
         tcgplayer: tcgInvRes,
         manapool: mpExtra.sellerInventory ?? null,
       },
+      tcgError,
       fallbackUrls: {
         manapool: mpFallbackSearchUrl,
       },
@@ -450,16 +591,20 @@ async function getComparison(url, forceRefresh = false) {
   const mpRaw = catalog.bySlug.get(parsed.slug) || null;
 
   if (!mpRaw) {
+    const mpExtra = await fetchManaPoolDepthAndSales(parsed.slug, forceRefresh);
     return {
       status: 'mp_not_in_export',
       sourceSite: 'manapool',
       slug: parsed.slug,
       manapool: { url: parsed.canonicalUrl },
-      manapoolDepth: null,
-      manapoolSales: null,
+      manapoolDepth: mpExtra.depth,
+      manapoolSales: mpExtra.recentSales,
       tcgplayer: null,
       tcgplayerDepth: null,
-      sellerInventory: null,
+      sellerInventory: {
+        tcgplayer: null,
+        manapool: mpExtra.sellerInventory ?? null,
+      },
       fallbackUrls: {
         tcgplayer: buildTcgSearchUrlFromSlug(parsed.slug),
       },
@@ -533,38 +678,77 @@ async function getComparison(url, forceRefresh = false) {
   };
 }
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (!message || message.type !== 'GET_COMPARISON') {
-    return false;
-  }
+if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
+  chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+    if (!message || message.type !== 'GET_COMPARISON') {
+      return false;
+    }
 
-  getComparison(message.url, Boolean(message.forceRefresh))
-    .then((result) => sendResponse({ ok: true, result }))
-    .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
+    getComparison(message.url, Boolean(message.forceRefresh))
+      .then((result) => sendResponse({ ok: true, result }))
+      .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
 
-  return true; // keep message channel open for async response
-});
+    return true; // keep message channel open for async response
+  });
+}
 
-function notifyActiveTabChanged(url) {
+function notifyActiveTabChanged(url, windowId = null) {
   chrome.runtime
-    .sendMessage({ type: 'ACTIVE_TAB_CHANGED', url: url || '' })
+    .sendMessage({ type: 'ACTIVE_TAB_CHANGED', url: url || '', windowId: windowId ?? null })
     .catch(() => {
       // Side panel may be closed; ignore missing receiver error
     });
 }
 
-chrome.tabs.onActivated.addListener(async ({ tabId }) => {
-  try {
-    const tab = await chrome.tabs.get(tabId);
-    if (tab?.url) notifyActiveTabChanged(tab.url);
-  } catch {
-    // Tab may have closed before query completed
-  }
-});
+if (typeof chrome !== 'undefined' && chrome?.tabs?.onActivated) {
+  chrome.tabs.onActivated.addListener(async ({ tabId }) => {
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      notifyActiveTabChanged(tab?.url || '', tab?.windowId ?? null);
+    } catch {
+      // Tab may have closed before query completed
+    }
+  });
+}
 
-chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
-  if (!tab?.active) return;
-  if (changeInfo.url || changeInfo.status === 'complete') {
-    notifyActiveTabChanged(changeInfo.url || tab.url || '');
-  }
-});
+if (typeof chrome !== 'undefined' && chrome?.tabs?.onUpdated) {
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    if (!tab?.active) return;
+    if (changeInfo.url || changeInfo.status === 'complete') {
+      notifyActiveTabChanged(changeInfo.url ?? tab.url ?? '', tab.windowId ?? null);
+    }
+  });
+}
+
+function resetCachesForTesting() {
+  catalogState = {
+    fetchedAt: 0,
+    asOf: null,
+    etag: null,
+    items: [],
+    byTcgId: new Map(),
+    bySlug: new Map(),
+  };
+  inflightCatalogPromise = null;
+  tcgCache.clear();
+  mpDepthCache.clear();
+  mpSalesCache.clear();
+  tcgListingsCache.clear();
+  tcgSalesCache.clear();
+  tcgInventoryCache.clear();
+  inflightRequests.tcgDetails.clear();
+  inflightRequests.tcgListings.clear();
+  inflightRequests.tcgSales.clear();
+  inflightRequests.tcgInventory.clear();
+  inflightRequests.mpDepth.clear();
+  inflightRequests.mpSales.clear();
+}
+
+export {
+  TtlCache,
+  rebuildIndexes,
+  ensureManaPoolCatalog,
+  fetchTcgplayerDepth,
+  getComparison,
+  resetCachesForTesting,
+};
