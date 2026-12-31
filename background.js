@@ -2,7 +2,7 @@ import {
   parseProductUrl,
   normalizeMpSlug,
   buildTcgSearchUrlFromSlug,
-} from './lib/fees.js';
+} from './lib/urls.js';
 import {
   parseManaPoolDepthPayload,
   parseManaPoolSealedId,
