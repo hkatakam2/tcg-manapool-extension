@@ -472,6 +472,8 @@ function renderComparison(c) {
         ? `TCGplayer lookup failed: ${escapeHtml(c.tcgError)}`
         : 'No linked TCGplayer product ID in Mana Pool’s sealed export.'
     );
+  } else if (c.tcgError) {
+    notices.push(`TCGplayer summary unavailable: ${escapeHtml(c.tcgError)}`);
   }
 
   return `
