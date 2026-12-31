@@ -1,4 +1,10 @@
-import { buildDepthBandsForRanges, calcManaPoolSealedTotal } from './lib/depth.js';
+import {
+  MP_CA_TO_US_FREE_SHIPPING_THRESHOLD,
+  MP_US_FREE_SHIPPING_THRESHOLD,
+  MP_US_SEALED_SHIPPING,
+  buildDepthBandsForRanges,
+  calcManaPoolSealedTotal,
+} from './lib/depth.js';
 import { formatMarketDeltaCue } from './lib/inventory.js';
 
 const TEST_TCG_URL =
@@ -7,6 +13,7 @@ const TEST_MP_URL = 'https://manapool.com/sealed/afr/collector-booster-pack';
 
 const state = {
   currentUrl: '',
+  windowId: null,
   comparison: null,
   loading: false,
   error: null,
@@ -243,7 +250,7 @@ function renderRecentSalesCard(tcgSales, mpSales) {
           ? row.quantity > 1
             ? `Item ${fmtMoney(row.price)} + ${fmtMoney(row.shippingPerUnit)}/ea (${fmtMoney(row.orderShipping)} order ship) = ${fmtMoney(row.landedPrice)}`
             : `Item ${fmtMoney(row.price)} + ${fmtMoney(row.orderShipping)} ship = ${fmtMoney(row.landedPrice)}`
-          : `Item ${fmtMoney(row.price)} (Free shipping ≥$60)`;
+          : `Item ${fmtMoney(row.price)} (Free shipping ≥$${MP_US_FREE_SHIPPING_THRESHOLD})`;
       return `
         <div class="sales-col-row mono" title="${escapeHtml(mpTooltip)}">
           <span class="sales-price">${fmtMoney(row.landedPrice)}</span>
@@ -269,7 +276,7 @@ function renderRecentSalesCard(tcgSales, mpSales) {
         ${renderRecentSalesColumn('col-divider', hasTcg, tcgRowsHtml)}
         ${renderRecentSalesColumn('', hasMp, mpRowsHtml)}
       </div>
-      <div class="depth-note">Both incl. ship (MP: +$9.99 &lt;$60, free ≥$60)</div>
+      <div class="depth-note">Both incl. ship (MP: +${fmtMoney(MP_US_SEALED_SHIPPING)} &lt;$${MP_US_FREE_SHIPPING_THRESHOLD}, free ≥$${MP_US_FREE_SHIPPING_THRESHOLD})</div>
     </details>
   `;
 }
@@ -341,8 +348,8 @@ function renderDualDepthCard(tcgListings, mpDepth) {
   const mpQtyText = mpDepth?.totalQuantity != null ? `${mpDepth.totalQuantity}` : '—';
   const rowCount = Math.max(displayTcgBands.length, displayMpBands.length);
   const footerNote = hasTcg
-    ? 'TCG bands · both incl. ship (MP: +$9.99 &lt;$60, free ≥$60) · (n) = cum.'
-    : 'MP bands (TCG unavailable) · incl. ship (+$9.99 &lt;$60, free ≥$60) · (n) = cum.';
+    ? `TCG bands · both incl. ship (MP: +${fmtMoney(MP_US_SEALED_SHIPPING)} &lt;$${MP_US_FREE_SHIPPING_THRESHOLD}, free ≥$${MP_US_FREE_SHIPPING_THRESHOLD}) · (n) = cum.`
+    : `MP bands (TCG unavailable) · incl. ship (+${fmtMoney(MP_US_SEALED_SHIPPING)} &lt;$${MP_US_FREE_SHIPPING_THRESHOLD}, free ≥$${MP_US_FREE_SHIPPING_THRESHOLD}) · (n) = cum.`;
 
   const rowsHtml = Array.from({ length: rowCount }, (_, idx) => {
     const tcgBand = displayTcgBands[idx] || null;
@@ -381,15 +388,21 @@ function renderDualDepthCard(tcgListings, mpDepth) {
 function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   const tcgListings = tcgDepth?.listings;
   const hasLoadedTcgListings = Boolean(tcgDepth?.listingsLoaded);
-  const tcgLowestTotal = hasLoadedTcgListings
-    ? (tcgListings?.lowestTotalPrice ?? null)
-    : (tcg?.lowestPriceWithShipping ?? tcg?.lowestPrice ?? null);
-  const tcgSubText =
-    tcgLowestTotal == null
-      ? '—'
-      : tcgListings?.topListings?.[0]?.shippingPrice === 0
-        ? 'Free shipping'
-        : 'Incl. shipping';
+  let tcgLowestTotal = null;
+  let tcgSubText = '—';
+  if (hasLoadedTcgListings) {
+    tcgLowestTotal = tcgListings?.lowestTotalPrice ?? null;
+    if (tcgLowestTotal != null) {
+      tcgSubText =
+        tcgListings?.topListings?.[0]?.shippingPrice === 0 ? 'Free shipping' : 'Incl. shipping';
+    }
+  } else if (tcg?.lowestPriceWithShipping != null) {
+    tcgLowestTotal = tcg.lowestPriceWithShipping;
+    tcgSubText = 'Incl. shipping';
+  } else if (tcg?.lowestPrice != null) {
+    tcgLowestTotal = tcg.lowestPrice;
+    tcgSubText = 'Item only (excl. ship)';
+  }
   const tcgQtyText = tcgListings
     ? tcgListings.isPartial
       ? `${tcgListings.totalQuantity}+`
@@ -415,7 +428,8 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   const mpLowestCountry = hasMpDepthLow
     ? (mpDepth.lowestTotalCountry || 'US')
     : (mpFallback?.country || 'US');
-  const mpThreshold = mpLowestCountry === 'CA' ? 200 : 60;
+  const mpThreshold =
+    mpLowestCountry === 'CA' ? MP_CA_TO_US_FREE_SHIPPING_THRESHOLD : MP_US_FREE_SHIPPING_THRESHOLD;
   const mpTitle =
     mpLowestTotal == null
       ? 'No Mana Pool total price available'
@@ -644,6 +658,8 @@ function renderComparison(c) {
         ? `TCGplayer lookup failed: ${escapeHtml(c.tcgError)}`
         : 'No linked TCGplayer product ID in Mana Pool’s sealed export.'
     );
+  } else if (c.tcgError) {
+    notices.push(`TCGplayer summary unavailable: ${escapeHtml(c.tcgError)}`);
   }
 
   return `
@@ -706,13 +722,23 @@ refreshBtn.addEventListener('click', async () => {
 });
 
 chrome.runtime.onMessage.addListener((message) => {
-  if (message?.type === 'ACTIVE_TAB_CHANGED' && message.url && message.url !== state.currentUrl) {
-    loadForUrl(message.url, false);
+  if (message?.type !== 'ACTIVE_TAB_CHANGED') return;
+  if (state.windowId != null && message.windowId != null && message.windowId !== state.windowId) {
+    return;
+  }
+  const nextUrl = message.url || '';
+  if (nextUrl !== state.currentUrl) {
+    loadForUrl(nextUrl, false);
   }
 });
 
 // Boot
 (async function init() {
+  try {
+    state.windowId = (await chrome.windows?.getCurrent?.())?.id ?? null;
+  } catch {
+    state.windowId = null;
+  }
   const url = await getActiveTabUrl();
   await loadForUrl(url, false);
 })();
