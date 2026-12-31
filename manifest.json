@@ -9,8 +9,7 @@
     "https://sb-api.manapool.com/*",
     "https://*.cloudfront.net/*",
     "https://mp-search-api.tcgplayer.com/*",
-    "https://mpapi.tcgplayer.com/*",
-    "https://www.tcgplayer.com/*"
+    "https://mpapi.tcgplayer.com/*"
   ],
   "background": {
     "service_worker": "background.js",
