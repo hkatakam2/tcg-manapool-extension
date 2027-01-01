@@ -284,6 +284,27 @@
 
     <section class="card">
       <div class="card-hdr">
+        <span>SerpApi (On-Demand 1st-Party Web Scan)</span>
+        <label class="check-inline" style="padding: 0; text-transform: none; letter-spacing: 0;">
+          <input id="serp-enabled" type="checkbox" checked />
+          Enabled
+        </label>
+      </div>
+      <div class="ebay-grid">
+        <label class="ebay-field ebay-field-full">
+          SerpApi API Key
+          <input id="serp-api-key" type="password" placeholder="Your SerpApi key..." autocomplete="off" />
+        </label>
+        <label class="ebay-field ebay-field-full">
+          Trusted 1st-Party Merchants (comma-separated)
+          <input id="serp-merchants" type="text" placeholder="Best Buy, GameStop, Forge &amp; Fire, Card Kingdom, Cape Fear Games, Evike, Top Deck Games" />
+        </label>
+      </div>
+      <p class="hint">Never auto-runs on page load — click <strong>Scan web</strong> in the Buy Elsewhere header to check (cached 45 min). Unverified 3rd-party sellers on Amazon/Walmart are silently dropped.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-hdr">
         <span>Trusted Shopify Stores (1st-Party)</span>
         <span>Free ship ≥ $ &nbsp;/&nbsp; Flat ship $</span>
       </div>

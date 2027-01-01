@@ -34,6 +34,7 @@ const state = {
   sourcing: null,
   sourcingLoading: false,
   sourcingError: null,
+  serpapiScanning: false,
   currentSparklineModel: null,
 };
 
@@ -198,6 +199,36 @@ async function loadSourcing(forceRefresh = false) {
   }
 }
 
+async function triggerSerpApiScan() {
+  const c = state.comparison;
+  if (!c || c.status === 'unsupported_page' || c.status === 'not_sealed') return;
+  const productName = c.productName || c.slug || '';
+  if (!productName || state.serpapiScanning) return;
+
+  const seq = ++state.sourcingSeq;
+  state.serpapiScanning = true;
+  updateBuyElsewhereUi();
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: 'SCAN_SERPAPI',
+      productName,
+      referenceLow: getReferenceLow(c),
+    });
+    if (seq !== state.sourcingSeq) return;
+    if (response?.ok && response.result) {
+      state.sourcing = response.result;
+    }
+  } catch {
+    // Keep existing Shopify/eBay results intact on scan error
+  } finally {
+    if (seq === state.sourcingSeq) {
+      state.serpapiScanning = false;
+      updateBuyElsewhereUi();
+    }
+  }
+}
+
 async function loadForUrl(url, forceRefresh = false) {
   const seq = ++state.requestSeq;
   state.historySeq += 1;
@@ -211,6 +242,7 @@ async function loadForUrl(url, forceRefresh = false) {
   state.sourcing = null;
   state.sourcingLoading = false;
   state.sourcingError = null;
+  state.serpapiScanning = false;
   state.currentSparklineModel = null;
   if (forceRefresh) refreshBtn.classList.add('spinning');
   render();
@@ -1089,15 +1121,28 @@ function renderBuyElsewhereBadge() {
   if (state.sourcingLoading && !state.sourcing) {
     return '<span class="buy-status mono">Checking…</span>';
   }
+
+  let webCtrl = '';
+  if (state.sourcing?.serpapiConfigured) {
+    if (state.serpapiScanning) {
+      webCtrl = '<span class="buy-status mono">Scanning…</span>';
+    } else if (state.sourcing.serpapiScanned) {
+      webCtrl = '<span class="buy-web-done mono" title="1st-party web scan cached for 45 min">Web ✓</span>';
+    } else {
+      webCtrl = '<button id="scan-web-btn" type="button" class="buy-scan-btn" title="Run on-demand 1st-party web scan via SerpApi (cached 45 min)">Scan web</button>';
+    }
+  }
+
   const offers = Array.isArray(state.sourcing?.offers) ? state.sourcing.offers : [];
+  let statusPill = '<span class="pill pill-muted">No deals</span>';
   if (offers.length > 0 && typeof offers[0].deltaVsMarket === 'number') {
     const bestSave = Math.abs(offers[0].deltaVsMarket);
-    return `<span class="pill pill-success mono buy-best-pill">Best -${fmtMoney(bestSave)}</span>`;
+    statusPill = `<span class="pill pill-success mono buy-best-pill">Best -${fmtMoney(bestSave)}</span>`;
+  } else if (state.sourcingError) {
+    statusPill = '<span class="pill pill-muted">Unavailable</span>';
   }
-  if (state.sourcingError) {
-    return '<span class="pill pill-muted">Unavailable</span>';
-  }
-  return '<span class="pill pill-muted">No deals</span>';
+
+  return webCtrl ? `<span class="buy-hdr-right">${webCtrl}${statusPill}</span>` : statusPill;
 }
 
 function renderBuyElsewhereBodyInner() {
@@ -1116,9 +1161,13 @@ function renderBuyElsewhereBodyInner() {
   const offers = Array.isArray(state.sourcing?.offers) ? state.sourcing.offers : [];
   const checkedCount = state.sourcing?.checkedCount ?? 0;
   const ebayChecked = Boolean(state.sourcing?.ebayChecked);
+  const serpapiScanned = Boolean(state.sourcing?.serpapiScanned);
 
   if (offers.length === 0) {
-    const scope = ebayChecked ? ' & eBay' : '';
+    const extras = [];
+    if (ebayChecked) extras.push('eBay');
+    if (serpapiScanned) extras.push('web');
+    const scope = extras.length > 0 ? ` · ${extras.join(' & ')}` : '';
     const label = checkedCount > 0
       ? `None cheaper across ${checkedCount} trusted stores${scope}`
       : `None cheaper across trusted stores${scope}`;
@@ -1144,7 +1193,9 @@ function renderBuyElsewhereBodyInner() {
           ? '<span class="buy-trust-star" title="Past trusted eBay seller">★</span>'
           : offer.trustTier === 'verified_ebay' && offer.trustBadge
             ? `<span class="buy-trust-pct mono" title="Verified Top-Rated eBay seller (${escapeHtml(offer.feedbackScore ?? '')} feedback)">${escapeHtml(offer.trustBadge)}</span>`
-            : '';
+            : offer.trustTier === 'verified_1p'
+              ? '<span class="buy-trust-check" title="Verified 1st-party merchant">✓</span>'
+              : '';
       const tooltip = `${offer.title} · ${offer.storeName} · ${fmtMoney(offer.itemPrice)} + ${offer.shippingPrice > 0 ? fmtMoney(offer.shippingPrice) : '$0.00'} ship = ${fmtMoney(offer.landedPrice)}`;
       return `
         <div class="buy-row" title="${escapeHtml(tooltip)}">
@@ -1179,10 +1230,17 @@ function renderBuyElsewhereCard() {
   `;
 }
 
+function wireScanWebButton() {
+  document.getElementById('scan-web-btn')?.addEventListener('click', () => {
+    triggerSerpApiScan();
+  });
+}
+
 function updateBuyElsewhereUi() {
   const badgeEl = document.getElementById('buy-elsewhere-badge');
   if (badgeEl) {
     badgeEl.innerHTML = renderBuyElsewhereBadge();
+    wireScanWebButton();
   }
   const bodyEl = document.getElementById('buy-elsewhere-body');
   if (bodyEl) {
@@ -1284,6 +1342,7 @@ function render() {
 
   contentEl.innerHTML = renderComparison(c);
   wireHistoryEvents();
+  wireScanWebButton();
 }
 
 // Event wiring

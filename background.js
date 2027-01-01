@@ -22,11 +22,14 @@ import {
 import {
   DEFAULT_SHOPIFY_STORES,
   DEFAULT_EBAY_CONFIG,
+  DEFAULT_SERPAPI_CONFIG,
   mergeStoreSettings,
   mergeEbaySettings,
+  mergeSerpApiSettings,
   buildShopifySearchQuery,
   normalizeShopifySuggestItem,
   normalizeEbayItem,
+  normalizeSerpApiShoppingItem,
   sortAndAnnotateOffers,
   selectTopCheaperOffers,
 } from './lib/sourcing.js';
@@ -36,14 +39,18 @@ const MP_SUPABASE_URL = 'https://sb-api.manapool.com';
 const MP_SUPABASE_ANON_KEY = 'sb_publishable_mwzveHhY-M-t19HCwYC1lw_pRUJyYZP';
 const MP_CACHE_KEY = 'mpSealedCatalog';
 const SOURCING_SETTINGS_KEY = 'sourcingSettings';
+const SERPAPI_CACHE_KEY = 'serpapiOfferCache';
 const MP_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const TCG_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DEPTH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const TCG_INVENTORY_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const HISTORY_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const SOURCING_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const SERPAPI_CACHE_TTL_MS = 45 * 60 * 1000; // 45 minutes
+const SERPAPI_MAX_CACHE_ENTRIES = 50;
 const FETCH_TIMEOUT_MS = 10_000; // 10 seconds
 const SHOPIFY_FETCH_TIMEOUT_MS = 6_000; // 6 seconds
+const SERPAPI_FETCH_TIMEOUT_MS = 8_000; // 8 seconds
 const DEFAULT_CACHE_MAX_ENTRIES = 100;
 
 class TtlCache {
@@ -830,11 +837,13 @@ async function getSourcingSettings() {
     return {
       stores: mergeStoreSettings(savedObj?.stores),
       ebay: mergeEbaySettings(savedObj?.ebay),
+      serpapi: mergeSerpApiSettings(savedObj?.serpapi),
     };
   } catch {
     return {
       stores: mergeStoreSettings(DEFAULT_SHOPIFY_STORES),
       ebay: mergeEbaySettings(DEFAULT_EBAY_CONFIG),
+      serpapi: mergeSerpApiSettings(DEFAULT_SERPAPI_CONFIG),
     };
   }
 }
@@ -842,28 +851,32 @@ async function getSourcingSettings() {
 async function saveSourcingSettings(payload) {
   let nextStores;
   let nextEbay;
+  let nextSerpApi;
 
+  const existing = await getSourcingSettings();
   if (Array.isArray(payload)) {
-    const existing = await getSourcingSettings();
     nextStores = mergeStoreSettings(payload);
     nextEbay = existing.ebay;
+    nextSerpApi = existing.serpapi;
   } else {
-    const existing = await getSourcingSettings();
     nextStores = mergeStoreSettings(payload?.stores ?? existing.stores);
     nextEbay = mergeEbaySettings(payload?.ebay ?? existing.ebay);
+    nextSerpApi = mergeSerpApiSettings(payload?.serpapi ?? existing.serpapi);
   }
 
   await chrome.storage.local.set({
     [SOURCING_SETTINGS_KEY]: {
       stores: nextStores,
       ebay: nextEbay,
+      serpapi: nextSerpApi,
     },
+    [SERPAPI_CACHE_KEY]: {},
   });
   if (ebayTokenState.clientId && ebayTokenState.clientId !== nextEbay.clientId) {
     ebayTokenState = { clientId: null, accessToken: null, expiresAt: 0 };
   }
   sourcingCache.clear();
-  return { stores: nextStores, ebay: nextEbay };
+  return { stores: nextStores, ebay: nextEbay, serpapi: nextSerpApi };
 }
 
 async function getEbayAccessToken(ebayConfig) {
@@ -1009,10 +1022,101 @@ async function fetchShopifyStoreOffers(store, productName) {
   }
 }
 
+function buildSerpCacheKey(productName, serpConfig) {
+  const merchants = Array.isArray(serpConfig?.trustedMerchants)
+    ? serpConfig.trustedMerchants.map((s) => String(s).trim().toLowerCase()).sort().join(';')
+    : '';
+  return `${String(productName || '').trim().toLowerCase()}|${merchants}`;
+}
+
+async function getCachedSerpApiOffers(cacheKey) {
+  try {
+    const stored = await chrome.storage.local.get(SERPAPI_CACHE_KEY);
+    const map = stored?.[SERPAPI_CACHE_KEY];
+    const entry = map && typeof map === 'object' ? map[cacheKey] : null;
+    if (!entry || !Array.isArray(entry.offers) || !entry.fetchedAt) return null;
+    if (Date.now() - entry.fetchedAt >= SERPAPI_CACHE_TTL_MS) return null;
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+async function setCachedSerpApiOffers(cacheKey, offers) {
+  try {
+    const stored = await chrome.storage.local.get(SERPAPI_CACHE_KEY);
+    const existing = stored?.[SERPAPI_CACHE_KEY];
+    const now = Date.now();
+    const next = {};
+    if (existing && typeof existing === 'object') {
+      for (const [k, v] of Object.entries(existing)) {
+        if (v && typeof v === 'object' && v.fetchedAt && now - v.fetchedAt < SERPAPI_CACHE_TTL_MS) {
+          next[k] = v;
+        }
+      }
+    }
+    delete next[cacheKey];
+    const keys = Object.keys(next);
+    while (keys.length >= SERPAPI_MAX_CACHE_ENTRIES) {
+      const oldest = keys.shift();
+      if (oldest) delete next[oldest];
+    }
+    next[cacheKey] = { offers, fetchedAt: now };
+    await chrome.storage.local.set({ [SERPAPI_CACHE_KEY]: next });
+  } catch {
+    // Ignore storage write errors
+  }
+}
+
+async function fetchSerpApiOffers(serpConfig, productName) {
+  if (!serpConfig?.enabled || !serpConfig?.apiKey) {
+    return { offers: [], error: null };
+  }
+
+  const query = buildShopifySearchQuery(productName);
+  if (!query) {
+    return { offers: [], error: null };
+  }
+
+  const url =
+    'https://serpapi.com/search.json' +
+    `?engine=google_shopping&q=${encodeURIComponent(query)}` +
+    `&gl=us&hl=en&num=20&api_key=${encodeURIComponent(serpConfig.apiKey)}`;
+
+  const signal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(SERPAPI_FETCH_TIMEOUT_MS)
+      : undefined;
+
+  try {
+    const res = await fetchWithTimeout(url, {
+      headers: { Accept: 'application/json' },
+      ...(signal ? { signal } : {}),
+    });
+
+    if (!res.ok) {
+      return { offers: [], error: `SerpApi HTTP ${res.status}` };
+    }
+
+    const payload = await res.json();
+    const results = Array.isArray(payload?.shopping_results) ? payload.shopping_results : [];
+    const offers = [];
+    for (const item of results) {
+      const normalized = normalizeSerpApiShoppingItem(item, productName, serpConfig);
+      if (normalized) offers.push(normalized);
+    }
+
+    return { offers, error: null };
+  } catch (err) {
+    return { offers: [], error: err?.message || 'SerpApi request failed' };
+  }
+}
+
 async function getSourcingOffers({
   productName,
   referenceLow = null,
   forceRefresh = false,
+  runSerpApi = false,
 } = {}) {
   const cleanName = typeof productName === 'string' ? productName.trim() : '';
   if (!cleanName) {
@@ -1023,12 +1127,15 @@ async function getSourcingOffers({
       totalMatches: 0,
       checkedCount: 0,
       ebayChecked: false,
+      serpapiConfigured: false,
+      serpapiScanned: false,
+      serpapiError: null,
       failedStores: [],
       fetchedAt: Date.now(),
     };
   }
 
-  const { stores, ebay } = await getSourcingSettings();
+  const { stores, ebay, serpapi } = await getSourcingSettings();
   const enabledStores = stores.filter((s) => s.enabled !== false);
   const storeSig = enabledStores
     .map((s) => `${s.domain}:${s.freeShipThreshold}:${s.flatShipping}:${s.currency}`)
@@ -1085,7 +1192,38 @@ async function getSourcingOffers({
     });
   }
 
-  const annotated = sortAndAnnotateOffers(rawResult.offers, referenceLow);
+  const serpapiConfigured = Boolean(serpapi?.enabled && serpapi?.apiKey);
+  let serpapiOffers = [];
+  let serpapiScanned = false;
+  let serpapiError = null;
+  let failedStores = Array.isArray(rawResult.failedStores) ? rawResult.failedStores.slice() : [];
+
+  if (serpapiConfigured) {
+    const serpKey = buildSerpCacheKey(cleanName, serpapi);
+    if (runSerpApi) {
+      const serpRes = await fetchSerpApiOffers(serpApiConfigSafe(serpapi), cleanName);
+      if (serpRes.error) {
+        serpapiError = serpRes.error;
+        failedStores.push('SerpApi');
+      } else {
+        serpapiOffers = serpRes.offers;
+        serpapiScanned = true;
+        await setCachedSerpApiOffers(serpKey, serpapiOffers);
+      }
+    } else {
+      const cachedSerp = await getCachedSerpApiOffers(serpKey);
+      if (cachedSerp) {
+        serpapiOffers = cachedSerp.offers;
+        serpapiScanned = true;
+      }
+    }
+  }
+
+  const mergedOffers = serpapiOffers.length > 0
+    ? [...rawResult.offers, ...serpapiOffers]
+    : rawResult.offers;
+  const annotated = sortAndAnnotateOffers(mergedOffers, referenceLow);
+
   return {
     productName: cleanName,
     referenceLow:
@@ -1096,9 +1234,16 @@ async function getSourcingOffers({
     totalMatches: annotated.length,
     checkedCount: rawResult.checkedCount,
     ebayChecked: Boolean(rawResult.ebayChecked),
-    failedStores: rawResult.failedStores,
+    serpapiConfigured,
+    serpapiScanned,
+    serpapiError,
+    failedStores,
     fetchedAt: rawResult.fetchedAt,
   };
+}
+
+function serpApiConfigSafe(cfg) {
+  return mergeSerpApiSettings(cfg);
 }
 
 if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
@@ -1129,6 +1274,19 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
         productName: message.productName || '',
         referenceLow: message.referenceLow ?? null,
         forceRefresh: Boolean(message.forceRefresh),
+        runSerpApi: false,
+      })
+        .then((result) => sendResponse({ ok: true, result }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
+      return true;
+    }
+
+    if (message.type === 'SCAN_SERPAPI') {
+      getSourcingOffers({
+        productName: message.productName || '',
+        referenceLow: message.referenceLow ?? null,
+        forceRefresh: false,
+        runSerpApi: true,
       })
         .then((result) => sendResponse({ ok: true, result }))
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
@@ -1137,17 +1295,18 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
 
     if (message.type === 'GET_SOURCING_SETTINGS') {
       getSourcingSettings()
-        .then(({ stores, ebay }) => sendResponse({ ok: true, stores, ebay }))
+        .then(({ stores, ebay, serpapi }) => sendResponse({ ok: true, stores, ebay, serpapi }))
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
       return true;
     }
 
     if (message.type === 'SAVE_SOURCING_SETTINGS') {
-      const payload = message.ebay !== undefined
-        ? { stores: message.stores, ebay: message.ebay }
-        : message.stores;
+      const payload =
+        message.ebay !== undefined || message.serpapi !== undefined
+          ? { stores: message.stores, ebay: message.ebay, serpapi: message.serpapi }
+          : message.stores;
       saveSourcingSettings(payload)
-        .then(({ stores, ebay }) => sendResponse({ ok: true, stores, ebay }))
+        .then(({ stores, ebay, serpapi }) => sendResponse({ ok: true, stores, ebay, serpapi }))
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
       return true;
     }

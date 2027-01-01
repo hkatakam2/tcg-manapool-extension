@@ -1,12 +1,18 @@
 import {
   DEFAULT_SHOPIFY_STORES,
   DEFAULT_EBAY_CONFIG,
+  DEFAULT_SERPAPI_CONFIG,
   normalizeStoreDomain,
   mergeEbaySettings,
+  mergeSerpApiSettings,
 } from './lib/sourcing.js';
 
 let stores = [];
 let ebay = { ...DEFAULT_EBAY_CONFIG, pastSellers: DEFAULT_EBAY_CONFIG.pastSellers.slice() };
+let serpapi = {
+  ...DEFAULT_SERPAPI_CONFIG,
+  trustedMerchants: DEFAULT_SERPAPI_CONFIG.trustedMerchants.slice(),
+};
 
 const listEl = document.getElementById('store-list');
 const statusEl = document.getElementById('status');
@@ -18,6 +24,10 @@ const ebayPastSellersEl = document.getElementById('ebay-past-sellers');
 const ebayMinPctEl = document.getElementById('ebay-min-pct');
 const ebayMinScoreEl = document.getElementById('ebay-min-score');
 const ebayTopRatedEl = document.getElementById('ebay-top-rated');
+
+const serpEnabledEl = document.getElementById('serp-enabled');
+const serpApiKeyEl = document.getElementById('serp-api-key');
+const serpMerchantsEl = document.getElementById('serp-merchants');
 
 function setStatus(message, kind = 'ok') {
   if (!message) {
@@ -47,6 +57,12 @@ function renderEbayForm() {
   ebayTopRatedEl.checked = ebay.requireTopRated !== false;
 }
 
+function renderSerpApiForm() {
+  serpEnabledEl.checked = serpapi.enabled !== false;
+  serpApiKeyEl.value = serpapi.apiKey || '';
+  serpMerchantsEl.value = (serpapi.trustedMerchants || []).join(', ');
+}
+
 function collectEbayDraft() {
   const pastSellers = ebayPastSellersEl.value
     .split(',')
@@ -61,6 +77,19 @@ function collectEbayDraft() {
     minFeedbackPct: Number(ebayMinPctEl.value),
     minFeedbackScore: Number(ebayMinScoreEl.value),
     requireTopRated: ebayTopRatedEl.checked,
+  });
+}
+
+function collectSerpApiDraft() {
+  const trustedMerchants = serpMerchantsEl.value
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  return mergeSerpApiSettings({
+    enabled: serpEnabledEl.checked,
+    apiKey: serpApiKeyEl.value,
+    trustedMerchants,
   });
 }
 
@@ -158,14 +187,21 @@ document.getElementById('add-btn').addEventListener('click', () => {
 
 document.getElementById('reset-btn').addEventListener('click', () => {
   stores = DEFAULT_SHOPIFY_STORES.map((s) => ({ ...s }));
-  const current = collectEbayDraft();
+  const currentEbay = collectEbayDraft();
   ebay = {
     ...DEFAULT_EBAY_CONFIG,
     pastSellers: DEFAULT_EBAY_CONFIG.pastSellers.slice(),
-    clientId: current.clientId,
-    clientSecret: current.clientSecret,
+    clientId: currentEbay.clientId,
+    clientSecret: currentEbay.clientSecret,
+  };
+  const currentSerp = collectSerpApiDraft();
+  serpapi = {
+    ...DEFAULT_SERPAPI_CONFIG,
+    trustedMerchants: DEFAULT_SERPAPI_CONFIG.trustedMerchants.slice(),
+    apiKey: currentSerp.apiKey,
   };
   renderEbayForm();
+  renderSerpApiForm();
   renderStores();
   setStatus('Reset stores and trust rules to defaults (kept API keys) — click Save settings to persist.', 'ok');
 });
@@ -173,18 +209,22 @@ document.getElementById('reset-btn').addEventListener('click', () => {
 document.getElementById('save-btn').addEventListener('click', async () => {
   const storeDraft = collectStoreDraft();
   const ebayDraft = collectEbayDraft();
+  const serpDraft = collectSerpApiDraft();
   try {
     const response = await chrome.runtime.sendMessage({
       type: 'SAVE_SOURCING_SETTINGS',
       stores: storeDraft,
       ebay: ebayDraft,
+      serpapi: serpDraft,
     });
     if (!response?.ok) {
       throw new Error(response?.error || 'Could not save settings');
     }
     stores = response.stores.map((s) => ({ ...s }));
     ebay = mergeEbaySettings(response.ebay);
+    serpapi = mergeSerpApiSettings(response.serpapi);
     renderEbayForm();
+    renderSerpApiForm();
     renderStores();
     setStatus('Saved! Open or refresh a product page to see updated Buy Elsewhere results.', 'ok');
   } catch (err) {
@@ -202,6 +242,7 @@ document.getElementById('save-btn').addEventListener('click', async () => {
         stores = DEFAULT_SHOPIFY_STORES.map((s) => ({ ...s }));
       }
       ebay = mergeEbaySettings(response.ebay);
+      serpapi = mergeSerpApiSettings(response.serpapi);
     } else {
       stores = DEFAULT_SHOPIFY_STORES.map((s) => ({ ...s }));
     }
@@ -209,5 +250,6 @@ document.getElementById('save-btn').addEventListener('click', async () => {
     stores = DEFAULT_SHOPIFY_STORES.map((s) => ({ ...s }));
   }
   renderEbayForm();
+  renderSerpApiForm();
   renderStores();
 })();
