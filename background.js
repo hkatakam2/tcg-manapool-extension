@@ -23,9 +23,9 @@ import {
   DEFAULT_SHOPIFY_STORES,
   mergeStoreSettings,
   buildShopifySearchQuery,
-  buildQuickCheckLinks,
   normalizeShopifySuggestItem,
   sortAndAnnotateOffers,
+  selectTopCheaperOffers,
 } from './lib/sourcing.js';
 
 const MP_SEALED_URL = 'https://manapool.com/api/v1/prices/sealed';
@@ -883,15 +883,14 @@ async function getSourcingOffers({
   forceRefresh = false,
 } = {}) {
   const cleanName = typeof productName === 'string' ? productName.trim() : '';
-  const quickLinks = buildQuickCheckLinks(cleanName);
   if (!cleanName) {
     return {
       productName: '',
       referenceLow: null,
       offers: [],
+      totalMatches: 0,
       checkedCount: 0,
       failedStores: [],
-      quickLinks,
       fetchedAt: Date.now(),
     };
   }
@@ -938,16 +937,17 @@ async function getSourcingOffers({
     });
   }
 
+  const annotated = sortAndAnnotateOffers(rawResult.offers, referenceLow);
   return {
     productName: cleanName,
     referenceLow:
       Number.isFinite(Number(referenceLow)) && Number(referenceLow) > 0
         ? Number(referenceLow)
         : null,
-    offers: sortAndAnnotateOffers(rawResult.offers, referenceLow),
+    offers: selectTopCheaperOffers(annotated, 2),
+    totalMatches: annotated.length,
     checkedCount: rawResult.checkedCount,
     failedStores: rawResult.failedStores,
-    quickLinks,
     fetchedAt: rawResult.fetchedAt,
   };
 }

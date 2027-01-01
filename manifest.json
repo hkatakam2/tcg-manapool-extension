@@ -21,6 +21,10 @@
   "side_panel": {
     "default_path": "sidepanel.html"
   },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": true
+  },
   "action": {
     "default_title": "Open TCG ↔ Mana Pool Panel",
     "default_icon": {

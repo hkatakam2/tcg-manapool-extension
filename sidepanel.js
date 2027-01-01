@@ -10,11 +10,6 @@ import {
   buildSparklineModel,
   formatCompactRange,
 } from './lib/history.js';
-import {
-  DEFAULT_SHOPIFY_STORES,
-  buildQuickCheckLinks,
-  normalizeStoreDomain,
-} from './lib/sourcing.js';
 
 const HISTORY_WINDOW_KEYS = ['1M', '3M', '6M', '1Y'];
 
@@ -33,15 +28,10 @@ const state = {
   historyByWindow: {},
   historyLoading: {},
   selectedHistoryWindow: '1M',
-  activeMode: 'seller',
   sourcingSeq: 0,
   sourcing: null,
   sourcingLoading: false,
   sourcingError: null,
-  storesDrawerOpen: false,
-  sourcingStores: null,
-  storesSaving: false,
-  storesError: null,
 };
 
 const contentEl = document.getElementById('content');
@@ -180,7 +170,7 @@ async function loadSourcing(forceRefresh = false) {
   const seq = ++state.sourcingSeq;
   state.sourcingLoading = true;
   state.sourcingError = null;
-  render();
+  updateBuyElsewhereUi();
 
   try {
     const response = await chrome.runtime.sendMessage({
@@ -200,47 +190,8 @@ async function loadSourcing(forceRefresh = false) {
   } finally {
     if (seq === state.sourcingSeq) {
       state.sourcingLoading = false;
-      refreshBtn.classList.remove('spinning');
-      render();
+      updateBuyElsewhereUi();
     }
-  }
-}
-
-async function loadSourcingSettings() {
-  try {
-    const response = await chrome.runtime.sendMessage({ type: 'GET_SOURCING_SETTINGS' });
-    if (response?.ok && Array.isArray(response.stores)) {
-      state.sourcingStores = response.stores.map((s) => ({ ...s }));
-      return;
-    }
-  } catch {
-    // Fallback to defaults if message fails
-  }
-  state.sourcingStores = DEFAULT_SHOPIFY_STORES.map((s) => ({ ...s }));
-}
-
-async function persistSourcingSettings(stores) {
-  state.storesSaving = true;
-  state.storesError = null;
-  render();
-
-  try {
-    const response = await chrome.runtime.sendMessage({
-      type: 'SAVE_SOURCING_SETTINGS',
-      stores,
-    });
-    if (!response?.ok) {
-      throw new Error(response?.error || 'Could not save store settings');
-    }
-    state.sourcingStores = response.stores.map((s) => ({ ...s }));
-    state.sourcing = null;
-    state.storesDrawerOpen = false;
-    state.storesSaving = false;
-    await loadSourcing(true);
-  } catch (err) {
-    state.storesSaving = false;
-    state.storesError = err?.message || 'Could not save store settings';
-    render();
   }
 }
 
@@ -257,7 +208,6 @@ async function loadForUrl(url, forceRefresh = false) {
   state.sourcing = null;
   state.sourcingLoading = false;
   state.sourcingError = null;
-  state.storesDrawerOpen = false;
   if (forceRefresh) refreshBtn.classList.add('spinning');
   render();
 
@@ -295,9 +245,7 @@ async function loadForUrl(url, forceRefresh = false) {
     loadedComparison.status !== 'not_sealed'
   ) {
     loadHistory('1M', forceRefresh);
-    if (state.activeMode === 'sourcing') {
-      loadSourcing(forceRefresh);
-    }
+    loadSourcing(forceRefresh);
   }
 }
 
@@ -1027,357 +975,100 @@ function updateHistoryUi() {
   }
 }
 
-function renderModeBar() {
-  const isSeller = state.activeMode !== 'sourcing';
-  return `
-    <div id="mode-bar" class="mode-bar" role="tablist" aria-label="Extension view mode">
-      <button type="button" class="mode-tab${isSeller ? ' active' : ''}" data-mode="seller" role="tab" aria-selected="${isSeller}">
-        Seller
-      </button>
-      <button type="button" class="mode-tab${!isSeller ? ' active' : ''}" data-mode="sourcing" role="tab" aria-selected="${!isSeller}">
-        Buy / Source
-      </button>
-    </div>
-  `;
-}
-
-function renderDeltaPill(delta) {
-  if (typeof delta !== 'number' || !Number.isFinite(delta)) return '';
-  if (Math.abs(delta) < 0.005) {
-    return '<span class="source-delta source-delta-even mono">At low</span>';
+function renderBuyElsewhereBadge() {
+  if (state.sourcingLoading && !state.sourcing) {
+    return '<span class="buy-status mono">Checking…</span>';
   }
-  const sign = delta > 0 ? '+' : '-';
-  const cls = delta < 0 ? 'source-delta-save' : 'source-delta-high';
-  return `<span class="source-delta ${cls} mono">${sign}${fmtMoney(Math.abs(delta)).replace('-', '')}</span>`;
+  const offers = Array.isArray(state.sourcing?.offers) ? state.sourcing.offers : [];
+  if (offers.length > 0 && typeof offers[0].deltaVsMarket === 'number') {
+    const bestSave = Math.abs(offers[0].deltaVsMarket);
+    return `<span class="pill pill-success mono buy-best-pill">Best -${fmtMoney(bestSave)}</span>`;
+  }
+  if (state.sourcingError) {
+    return '<span class="pill pill-muted">Unavailable</span>';
+  }
+  return '<span class="pill pill-muted">No deals</span>';
 }
 
-function renderStoresDrawer() {
-  if (!state.storesDrawerOpen) return '';
-  const stores = Array.isArray(state.sourcingStores) && state.sourcingStores.length > 0
-    ? state.sourcingStores
-    : DEFAULT_SHOPIFY_STORES;
+function renderBuyElsewhereBodyInner() {
+  if (state.sourcingLoading && !state.sourcing) {
+    return `
+      <div class="buy-loading">
+        <div class="skeleton buy-skeleton"></div>
+      </div>
+    `;
+  }
 
-  const rowsHtml = stores
-    .map((store, idx) => {
-      const domainLabel = escapeHtml(store.domain);
-      const currBadge =
-        store.currency === 'CAD'
-          ? '<span class="source-currency-pill">CAD</span>'
+  if (state.sourcingError) {
+    return '<div class="buy-empty-row"><span>Could not check trusted stores</span><span class="mono">—</span></div>';
+  }
+
+  const offers = Array.isArray(state.sourcing?.offers) ? state.sourcing.offers : [];
+  const checkedCount = state.sourcing?.checkedCount ?? 0;
+
+  if (offers.length === 0) {
+    const label = checkedCount > 0
+      ? `None cheaper across ${checkedCount} trusted stores`
+      : 'None cheaper across trusted stores';
+    return `<div class="buy-empty-row"><span>${escapeHtml(label)}</span><span class="mono">—</span></div>`;
+  }
+
+  return offers
+    .slice(0, 2)
+    .map((offer) => {
+      const shipLabel =
+        typeof offer.shippingPrice === 'number' && offer.shippingPrice > 0
+          ? `+$${Math.round(offer.shippingPrice)}`
+          : 'Free';
+      const saveText =
+        typeof offer.deltaVsMarket === 'number'
+          ? `-${fmtMoney(Math.abs(offer.deltaVsMarket))}`
           : '';
+      const cadTag = offer.currencyNote
+        ? `<span class="buy-cad-tag" title="${escapeHtml(offer.originalPrice ? `CA$${offer.originalPrice.toFixed(2)} est. USD` : 'CAD→USD est.')}">CAD</span>`
+        : '';
+      const tooltip = `${offer.title} · ${offer.storeName} · ${fmtMoney(offer.itemPrice)} + ${offer.shippingPrice > 0 ? fmtMoney(offer.shippingPrice) : '$0.00'} ship = ${fmtMoney(offer.landedPrice)}`;
       return `
-        <div class="store-cfg-row" data-store-idx="${idx}">
-          <label class="store-cfg-toggle" title="${domainLabel}">
-            <input type="checkbox" class="store-enabled-input" data-idx="${idx}" ${store.enabled !== false ? 'checked' : ''} />
-            <span class="store-cfg-name">${escapeHtml(store.name)}</span>
-            ${currBadge}
-          </label>
-          <div class="store-cfg-nums">
-            <label class="store-num-field" title="Free shipping threshold ($)">
-              <span>≥$</span>
-              <input type="number" min="0" step="1" class="store-threshold-input mono" data-idx="${idx}" value="${escapeHtml(store.freeShipThreshold)}" />
-            </label>
-            <label class="store-num-field" title="Flat shipping below threshold ($)">
-              <span>+$</span>
-              <input type="number" min="0" step="0.01" class="store-ship-input mono" data-idx="${idx}" value="${escapeHtml(store.flatShipping)}" />
-            </label>
-            ${
-              store.isCustom
-                ? `<button type="button" class="store-remove-btn" data-idx="${idx}" title="Remove store" aria-label="Remove ${escapeHtml(store.name)}">×</button>`
-                : ''
-            }
+        <div class="buy-row" title="${escapeHtml(tooltip)}">
+          <div class="buy-store-cell">
+            <span class="buy-store-name">${escapeHtml(offer.storeName)}</span>
+            ${cadTag}
+          </div>
+          <div class="buy-metrics mono">
+            <span class="buy-ship">${escapeHtml(shipLabel)}</span>
+            <strong class="buy-price">${fmtMoney(offer.landedPrice)}</strong>
+            <span class="buy-save">${escapeHtml(saveText)}</span>
+            <a class="buy-link" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer">Buy ↗</a>
           </div>
         </div>
       `;
     })
     .join('');
+}
 
+function renderBuyElsewhereCard() {
   return `
-    <div id="stores-drawer" class="stores-drawer">
-      <div class="stores-drawer-hdr">
-        <span>Trusted Shopify Stores</span>
-        <span class="stores-drawer-hint">Free ship ≥ / Flat ship</span>
+    <section id="buy-elsewhere-card" class="ledger-section buy-elsewhere-section">
+      <div class="ledger-sec-hdr">
+        <span class="section-title">Buy Elsewhere</span>
+        <span id="buy-elsewhere-badge">${renderBuyElsewhereBadge()}</span>
       </div>
-      ${state.storesError ? `<div class="stores-error">${escapeHtml(state.storesError)}</div>` : ''}
-      <div class="stores-cfg-list">
-        ${rowsHtml}
+      <div id="buy-elsewhere-body" class="buy-list">
+        ${renderBuyElsewhereBodyInner()}
       </div>
-      <div class="store-add-form">
-        <div class="store-add-title">Add Shopify Store</div>
-        <div class="store-add-grid">
-          <input id="add-store-name" type="text" placeholder="Store name" class="store-add-input" />
-          <input id="add-store-domain" type="text" placeholder="domain.com" class="store-add-input mono" />
-          <input id="add-store-threshold" type="number" min="0" step="1" value="150" placeholder="Free ≥" class="store-add-input mono" title="Free shipping threshold ($)" />
-          <input id="add-store-ship" type="number" min="0" step="0.01" value="9.99" placeholder="Ship $" class="store-add-input mono" title="Flat shipping ($)" />
-        </div>
-        <button id="add-store-btn" type="button" class="btn-mini">+ Add store</button>
-      </div>
-      <div class="stores-drawer-actions">
-        <button id="reset-stores-btn" type="button" class="btn-mini btn-mini-ghost">Reset defaults</button>
-        <div class="stores-drawer-right">
-          <button id="cancel-stores-btn" type="button" class="btn-mini btn-mini-ghost">Close</button>
-          <button id="save-stores-btn" type="button" class="btn-mini btn-mini-primary" ${state.storesSaving ? 'disabled' : ''}>
-            ${state.storesSaving ? 'Saving…' : 'Save & Recheck'}
-          </button>
-        </div>
-      </div>
-    </div>
+    </section>
   `;
 }
 
-function renderSourcingBody(c) {
-  const productName = c.productName || c.slug || 'Sealed Product';
-  const refLow = getReferenceLow(c);
-  const sourcing = state.sourcing;
-  const offers = Array.isArray(sourcing?.offers) ? sourcing.offers : [];
-  const checkedCount = sourcing?.checkedCount ?? DEFAULT_SHOPIFY_STORES.length;
-  const failedStores = Array.isArray(sourcing?.failedStores) ? sourcing.failedStores : [];
-  const quickLinks =
-    Array.isArray(sourcing?.quickLinks) && sourcing.quickLinks.length > 0
-      ? sourcing.quickLinks
-      : buildQuickCheckLinks(productName);
-
-  let statusText = 'Ready';
-  if (state.sourcingLoading) {
-    statusText = 'Checking…';
-  } else if (sourcing) {
-    const dealWord = offers.length === 1 ? 'offer' : 'offers';
-    statusText = `${checkedCount} stores · ${offers.length} ${dealWord}`;
+function updateBuyElsewhereUi() {
+  const badgeEl = document.getElementById('buy-elsewhere-badge');
+  if (badgeEl) {
+    badgeEl.innerHTML = renderBuyElsewhereBadge();
   }
-
-  let listHtml = '';
-  if (state.sourcingLoading && !sourcing) {
-    listHtml = `
-      <div class="source-loading">
-        <div class="skeleton"></div>
-        <div class="skeleton" style="width: 82%"></div>
-        <div class="skeleton" style="width: 68%"></div>
-      </div>
-    `;
-  } else if (state.sourcingError) {
-    listHtml = `
-      <div class="source-empty">
-        <strong>Could not check stores.</strong> ${escapeHtml(state.sourcingError)}
-        <div><button id="retry-sourcing-btn" type="button" class="btn-mini">Retry</button></div>
-      </div>
-    `;
-  } else if (offers.length === 0) {
-    listHtml = `
-      <div class="source-empty">
-        <strong>No in-stock matches found</strong> across ${checkedCount} trusted Shopify stores.
-        <span class="source-empty-sub">Strict filter hides singles, opened boxes, wrong variants, and non-English listings.</span>
-      </div>
-    `;
-  } else {
-    listHtml = `
-      <div class="source-list">
-        ${offers
-          .map((offer) => {
-            const shipSub = formatShippingSubText(offer.itemPrice, offer.shippingPrice, {
-              fallback: 'Est. incl. ship',
-            });
-            const cadPill = offer.currencyNote
-              ? `<span class="source-currency-pill" title="${escapeHtml(offer.originalPrice ? `Listed at CA$${offer.originalPrice.toFixed(2)}` : 'Converted from CAD')}">${escapeHtml(offer.currencyNote)}</span>`
-              : '';
-            return `
-              <div class="source-row">
-                <div class="source-row-top">
-                  <div class="source-store-wrap">
-                    <span class="source-store-name">${escapeHtml(offer.storeName)}</span>
-                    ${cadPill}
-                  </div>
-                  <div class="source-price-wrap">
-                    <span class="source-landed mono">${fmtMoney(offer.landedPrice)}</span>
-                    ${renderDeltaPill(offer.deltaVsMarket)}
-                  </div>
-                </div>
-                <div class="source-row-bot">
-                  <span class="source-title" title="${escapeHtml(offer.title)}">${escapeHtml(offer.title)}</span>
-                  <div class="source-meta-right">
-                    <span class="source-ship mono">${escapeHtml(shipSub)}</span>
-                    <a class="source-buy-link" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer">Buy ↗</a>
-                  </div>
-                </div>
-              </div>
-            `;
-          })
-          .join('')}
-      </div>
-    `;
+  const bodyEl = document.getElementById('buy-elsewhere-body');
+  if (bodyEl) {
+    bodyEl.innerHTML = renderBuyElsewhereBodyInner();
   }
-
-  const failedNote =
-    !state.sourcingLoading && failedStores.length > 0
-      ? `<div class="source-failed-note">Skipped (${failedStores.length}): ${escapeHtml(failedStores.slice(0, 3).join(', '))}${failedStores.length > 3 ? '…' : ''}</div>`
-      : '';
-
-  const quickLinksHtml = quickLinks
-    .map(
-      (link) =>
-        `<a class="quick-portal-pill" href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(link.name)} ↗</a>`
-    )
-    .join('');
-
-  return `
-    <div class="ledger">
-      ${renderModeBar()}
-      <section class="ledger-product-bar">
-        <div class="product-bar-main">
-          ${c.setCode ? `<span class="pill pill-muted mono product-set">${escapeHtml(c.setCode)}</span>` : ''}
-          <h1 class="product-title" title="${escapeHtml(productName)}">${escapeHtml(productName)}</h1>
-        </div>
-        ${
-          refLow != null
-            ? `<span class="pill pill-muted mono ref-low-pill" title="Lowest listed total price on TCGplayer or Mana Pool">Ref ${fmtMoney(refLow)}</span>`
-            : ''
-        }
-      </section>
-
-      <section class="ledger-section">
-        <div class="ledger-sec-hdr source-sec-hdr">
-          <div class="source-hdr-left">
-            <span class="section-title">Trusted Portals</span>
-            <span class="source-status mono">${escapeHtml(statusText)}</span>
-          </div>
-          <button id="toggle-stores-btn" type="button" class="btn-mini btn-stores${state.storesDrawerOpen ? ' active' : ''}" aria-expanded="${state.storesDrawerOpen}">
-            ⚙ Stores
-          </button>
-        </div>
-        ${renderStoresDrawer()}
-        ${listHtml}
-        ${failedNote}
-      </section>
-
-      <section class="ledger-section">
-        <div class="ledger-sec-hdr">
-          <span class="section-title">Quick-Check Portals</span>
-          <span class="source-status">1-click search</span>
-        </div>
-        <div class="quick-portals-grid">
-          ${quickLinksHtml}
-        </div>
-      </section>
-    </div>
-  `;
-}
-
-function wireModeEvents() {
-  const modeBar = document.getElementById('mode-bar');
-  if (!modeBar || modeBar.dataset.bound) return;
-  modeBar.dataset.bound = '1';
-  modeBar.addEventListener('click', (event) => {
-    const tab = event.target.closest('.mode-tab');
-    if (!tab) return;
-    const nextMode = tab.dataset.mode;
-    if (nextMode !== 'seller' && nextMode !== 'sourcing') return;
-    if (state.activeMode === nextMode) return;
-    state.activeMode = nextMode;
-    state.storesDrawerOpen = false;
-    render();
-    if (nextMode === 'sourcing') {
-      loadSourcing(false);
-    }
-  });
-}
-
-function collectStoreDraftFromDom() {
-  const base = Array.isArray(state.sourcingStores) && state.sourcingStores.length > 0
-    ? state.sourcingStores
-    : DEFAULT_SHOPIFY_STORES;
-  const rows = document.querySelectorAll('.store-cfg-row');
-  return Array.from(rows).map((row) => {
-    const idx = Number(row.dataset.storeIdx);
-    const original = base[idx] || {};
-    const enabled = row.querySelector('.store-enabled-input')?.checked !== false;
-    const thresholdRaw = Number(row.querySelector('.store-threshold-input')?.value);
-    const shipRaw = Number(row.querySelector('.store-ship-input')?.value);
-    return {
-      ...original,
-      enabled,
-      freeShipThreshold: Number.isFinite(thresholdRaw) && thresholdRaw >= 0 ? thresholdRaw : original.freeShipThreshold,
-      flatShipping: Number.isFinite(shipRaw) && shipRaw >= 0 ? shipRaw : original.flatShipping,
-    };
-  });
-}
-
-function wireSourcingEvents() {
-  document.getElementById('retry-sourcing-btn')?.addEventListener('click', () => {
-    loadSourcing(true);
-  });
-
-  document.getElementById('toggle-stores-btn')?.addEventListener('click', async () => {
-    state.storesDrawerOpen = !state.storesDrawerOpen;
-    state.storesError = null;
-    if (state.storesDrawerOpen && !state.sourcingStores) {
-      await loadSourcingSettings();
-    }
-    render();
-  });
-
-  document.getElementById('cancel-stores-btn')?.addEventListener('click', () => {
-    state.storesDrawerOpen = false;
-    state.storesError = null;
-    render();
-  });
-
-  document.getElementById('reset-stores-btn')?.addEventListener('click', () => {
-    state.sourcingStores = DEFAULT_SHOPIFY_STORES.map((s) => ({ ...s }));
-    state.storesError = null;
-    render();
-  });
-
-  document.getElementById('save-stores-btn')?.addEventListener('click', () => {
-    const draft = collectStoreDraftFromDom();
-    persistSourcingSettings(draft);
-  });
-
-  document.querySelectorAll('.store-remove-btn').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const idx = Number(btn.dataset.idx);
-      const draft = collectStoreDraftFromDom();
-      draft.splice(idx, 1);
-      state.sourcingStores = draft;
-      render();
-    });
-  });
-
-  document.getElementById('add-store-btn')?.addEventListener('click', () => {
-    const nameInput = document.getElementById('add-store-name');
-    const domainInput = document.getElementById('add-store-domain');
-    const thresholdInput = document.getElementById('add-store-threshold');
-    const shipInput = document.getElementById('add-store-ship');
-
-    const domain = normalizeStoreDomain(domainInput?.value || '');
-    if (!domain) {
-      state.storesError = 'Enter a valid Shopify domain (e.g. mylgs.com).';
-      render();
-      return;
-    }
-
-    const draft = collectStoreDraftFromDom();
-    if (draft.some((s) => normalizeStoreDomain(s.domain) === domain)) {
-      state.storesError = `${domain} is already in your list.`;
-      render();
-      return;
-    }
-
-    const name = (nameInput?.value || '').trim() || domain;
-    const freeShipThreshold = Number(thresholdInput?.value);
-    const flatShipping = Number(shipInput?.value);
-
-    draft.push({
-      id: domain.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, ''),
-      name,
-      domain,
-      enabled: true,
-      freeShipThreshold: Number.isFinite(freeShipThreshold) && freeShipThreshold >= 0 ? freeShipThreshold : 150,
-      flatShipping: Number.isFinite(flatShipping) && flatShipping >= 0 ? flatShipping : 9.99,
-      currency: 'USD',
-      isCustom: true,
-    });
-    state.sourcingStores = draft;
-    state.storesError = null;
-    render();
-  });
 }
 
 function renderComparison(c) {
@@ -1420,7 +1111,6 @@ function renderComparison(c) {
 
   return `
     <div class="ledger">
-      ${renderModeBar()}
       <section class="ledger-product-bar">
         <div class="product-bar-main">
           ${c.setCode ? `<span class="pill pill-muted mono product-set">${escapeHtml(c.setCode)}</span>` : ''}
@@ -1440,6 +1130,7 @@ function renderComparison(c) {
       ${renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth)}
       ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales)}
       ${renderHistoryCard()}
+      ${renderBuyElsewhereCard()}
     </div>
   `;
 }
@@ -1472,25 +1163,12 @@ function render() {
     return;
   }
 
-  if (state.activeMode === 'sourcing') {
-    contentEl.innerHTML = renderSourcingBody(c);
-    wireModeEvents();
-    wireSourcingEvents();
-    return;
-  }
-
   contentEl.innerHTML = renderComparison(c);
-  wireModeEvents();
   wireHistoryEvents();
 }
 
 // Event wiring
 refreshBtn.addEventListener('click', async () => {
-  if (state.activeMode === 'sourcing' && state.comparison && state.comparison.status !== 'unsupported_page' && state.comparison.status !== 'not_sealed') {
-    refreshBtn.classList.add('spinning');
-    loadSourcing(true);
-    return;
-  }
   const url = (await getActiveTabUrl()) || state.currentUrl;
   loadForUrl(url, true);
 });

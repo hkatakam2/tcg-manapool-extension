@@ -585,14 +585,11 @@ test('getSourcingOffers fetches enabled Shopify stores in parallel, tolerates fa
   assert.equal(fetchCount, 3);
   assert.equal(first.checkedCount, 3);
   assert.deepEqual(first.failedStores, ['Unplugged Gaming']);
-  assert.equal(first.offers.length, 2);
+  assert.equal(first.totalMatches, 2);
+  assert.equal(first.offers.length, 1); // only Kollect Korner beats $142.00
   assert.equal(first.offers[0].storeId, 'kollect-korner');
   assert.equal(first.offers[0].landedPrice, 124.99);
   assert.equal(first.offers[0].deltaVsMarket, -17.01);
-  assert.equal(first.offers[1].storeId, 'boardtopia');
-  assert.equal(first.offers[1].landedPrice, 149.98); // 139.99 + 9.99 ship
-  assert.equal(first.offers[1].deltaVsMarket, 7.98);
-  assert.equal(first.quickLinks.length, 7);
 
   // Second call uses cache (0 new fetches)
   const cached = await getSourcingOffers({
@@ -600,6 +597,8 @@ test('getSourcingOffers fetches enabled Shopify stores in parallel, tolerates fa
     referenceLow: 140.0,
   });
   assert.equal(fetchCount, 3);
+  assert.equal(cached.totalMatches, 2);
+  assert.equal(cached.offers.length, 1);
   assert.equal(cached.offers[0].deltaVsMarket, -15.01);
 
   // Saving settings clears cache

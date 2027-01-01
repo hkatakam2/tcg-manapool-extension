@@ -7,12 +7,12 @@ import {
   normalizeStoreDomain,
   mergeStoreSettings,
   buildShopifySearchQuery,
-  buildQuickCheckLinks,
   parseSealedProductSignature,
   matchesSealedProduct,
   estimateStoreShipping,
   normalizeShopifySuggestItem,
   sortAndAnnotateOffers,
+  selectTopCheaperOffers,
 } from '../lib/sourcing.js';
 
 test('DEFAULT_SHOPIFY_STORES seeds all 11 confirmed Shopify portals', () => {
@@ -73,18 +73,11 @@ test('mergeStoreSettings falls back to defaults and sanitizes saved/custom store
   assert.equal(custom[1].isCustom, true);
 });
 
-test('buildShopifySearchQuery cleans MTG noise and buildQuickCheckLinks encodes URLs', () => {
+test('buildShopifySearchQuery cleans MTG noise words and punctuation', () => {
   assert.equal(
     buildShopifySearchQuery('Magic: The Gathering - Foundations Play Booster Box'),
     'Foundations Play Booster Box'
   );
-  const links = buildQuickCheckLinks('Foundations Play Booster Box');
-  assert.equal(links.length, 7);
-  const ff = links.find((l) => l.id === 'forge-and-fire');
-  assert.ok(ff.url.startsWith('https://forgeandfiregaming.com/search.php?search_query='));
-  assert.ok(ff.url.includes('Foundations'));
-  const hills = links.find((l) => l.id === 'hills-wholesale');
-  assert.ok(hills.url.includes('wholesalegaming.biz'));
 });
 
 test('parseSealedProductSignature normalizes display to box and flags exclusions', () => {
@@ -105,23 +98,19 @@ test('matchesSealedProduct enforces exact product type, English, and excludes ju
   assert.equal(matchesSealedProduct(target, 'Magic: The Gathering Foundations Play Booster Display'), true);
   assert.equal(matchesSealedProduct(target, 'MTG Foundations Play Booster Box'), true);
 
-  // Wrong product types
   assert.equal(matchesSealedProduct(target, 'Foundations Collector Booster Box'), false);
   assert.equal(matchesSealedProduct(target, 'Foundations Play Booster Pack'), false);
   assert.equal(matchesSealedProduct(target, 'Foundations Bundle'), false);
   assert.equal(matchesSealedProduct(target, 'Foundations Play Booster Box Case'), false);
   assert.equal(matchesSealedProduct(target, 'Foundations Play Booster 6 Box Case'), false);
 
-  // Non-English & junk
   assert.equal(matchesSealedProduct(target, 'Foundations Play Booster Box (Japanese)'), false);
   assert.equal(matchesSealedProduct(target, 'Foundations Play Booster Box Damaged'), false);
   assert.equal(matchesSealedProduct(target, 'Foundations Play Booster Mystery Repack'), false);
   assert.equal(matchesSealedProduct(target, 'Foundations Play Booster Sleeves'), false);
 
-  // Different set
   assert.equal(matchesSealedProduct(target, 'Bloomburrow Play Booster Box'), false);
 
-  // Gift bundle vs regular bundle
   assert.equal(
     matchesSealedProduct('Modern Horizons 3 - Bundle', 'MTG Modern Horizons 3 Gift Bundle'),
     false
@@ -152,7 +141,7 @@ test('normalizeShopifySuggestItem converts CAD, filters OOS, and builds full URL
     'Foundations - Play Booster Box'
   );
   assert.equal(usdOffer.itemPrice, 115);
-  assert.equal(usdOffer.shippingPrice, 0); // Kollect Korner free >= $75
+  assert.equal(usdOffer.shippingPrice, 0);
   assert.equal(usdOffer.landedPrice, 115);
   assert.equal(usdOffer.url, 'https://kollectkorner.com/products/mtg-foundations-play-booster-display');
   assert.equal(usdOffer.currencyNote, null);
@@ -173,7 +162,6 @@ test('normalizeShopifySuggestItem converts CAD, filters OOS, and builds full URL
   assert.equal(cadOffer.currencyNote, 'CAD→USD est.');
   assert.equal(cadOffer.originalPrice, 180);
 
-  // Out of stock filtered out
   assert.equal(
     normalizeShopifySuggestItem(
       { title: 'Foundations Play Booster Box', price: '110.00', available: false, url: '/p/1' },
@@ -184,24 +172,41 @@ test('normalizeShopifySuggestItem converts CAD, filters OOS, and builds full URL
   );
 });
 
-test('sortAndAnnotateOffers deduplicates, sorts by landedPrice, and computes deltaVsMarket', () => {
-  const offers = sortAndAnnotateOffers(
+test('sortAndAnnotateOffers and selectTopCheaperOffers keep only top 2 cheaper deals', () => {
+  const sorted = sortAndAnnotateOffers(
     [
       { storeId: 'b', url: 'https://b.com/1', inStock: true, landedPrice: 149.99 },
+      { storeId: 'c', url: 'https://c.com/1', inStock: true, landedPrice: 138.00 },
       { storeId: 'a', url: 'https://a.com/1', inStock: true, landedPrice: 124.99 },
       { storeId: 'a', url: 'https://a.com/1', inStock: true, landedPrice: 124.99 }, // dup
-      { storeId: 'c', url: 'https://c.com/1', inStock: false, landedPrice: 99.0 }, // oos
-      { storeId: 'd', url: 'https://d.com/1', inStock: true, landedPrice: 142.0 },
+      { storeId: 'e', url: 'https://e.com/1', inStock: true, landedPrice: 131.50 },
+      { storeId: 'oos', url: 'https://oos.com/1', inStock: false, landedPrice: 99.0 }, // oos
+      { storeId: 'd', url: 'https://d.com/1', inStock: true, landedPrice: 142.0 }, // equal to ref
     ],
     142.0
   );
 
-  assert.equal(offers.length, 3);
+  assert.equal(sorted.length, 5);
   assert.deepEqual(
-    offers.map((o) => o.storeId),
-    ['a', 'd', 'b']
+    sorted.map((o) => o.storeId),
+    ['a', 'e', 'c', 'd', 'b']
   );
-  assert.equal(offers[0].deltaVsMarket, -17.01);
-  assert.equal(offers[1].deltaVsMarket, 0);
-  assert.equal(offers[2].deltaVsMarket, 7.99);
+
+  const topTwo = selectTopCheaperOffers(sorted, 2);
+  assert.equal(topTwo.length, 2);
+  assert.deepEqual(
+    topTwo.map((o) => o.storeId),
+    ['a', 'e']
+  );
+  assert.equal(topTwo[0].deltaVsMarket, -17.01);
+  assert.equal(topTwo[1].deltaVsMarket, -10.5);
+
+  // None cheaper returns empty array
+  assert.deepEqual(
+    selectTopCheaperOffers(
+      [{ storeId: 'b', deltaVsMarket: 0 }, { storeId: 'c', deltaVsMarket: 5.0 }, { storeId: 'd', deltaVsMarket: null }],
+      2
+    ),
+    []
+  );
 });
