@@ -8,6 +8,7 @@ import {
   mergeSerpApiSettings,
   mergeDirectPortalSettings,
 } from './lib/sourcing.js';
+import { escapeHtml } from './lib/format.js';
 
 let stores = [];
 let ebay = { ...DEFAULT_EBAY_CONFIG, pastSellers: DEFAULT_EBAY_CONFIG.pastSellers.slice() };
@@ -41,14 +42,6 @@ function setStatus(message, kind = 'ok') {
   }
   statusEl.className = `status ${kind}`;
   statusEl.textContent = message;
-}
-
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
 }
 
 function renderEbayForm() {
