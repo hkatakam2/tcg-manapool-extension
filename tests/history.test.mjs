@@ -6,6 +6,8 @@ import {
   normalizeManaPoolPriceHistory,
   buildSparklineModel,
   formatCompactRange,
+  formatShortChartDate,
+  resolveHistoryHover,
 } from '../lib/history.js';
 
 test('normalizeTcgplayerPriceHistory prefers English Unopened SKU, excludes zero-sale buckets, and uses landed prices', () => {
@@ -221,4 +223,108 @@ test('formatCompactRange formats standard and $1,000+ ranges compactly', () => {
   assert.equal(formatCompactRange(42.5, 42.5), '$42.50');
   assert.equal(formatCompactRange(38.5, 45.38), '$38.50–$45.38');
   assert.equal(formatCompactRange(1050.2, 1290.8), '$1,050–$1,291');
+});
+
+test('formatShortChartDate formats UTC timestamps cleanly', () => {
+  assert.equal(formatShortChartDate(Date.parse('2026-12-18T00:00:00Z')), 'Dec 18');
+  assert.equal(formatShortChartDate(Date.parse('2027-01-01T23:59:59Z')), 'Jan 1');
+  assert.equal(formatShortChartDate(NaN), '');
+  assert.equal(formatShortChartDate(null), '');
+});
+
+test('buildSparklineModel builds 1, 2, or 3 dateTicks and retains point coords', () => {
+  const day = 86_400_000;
+  const d0 = Date.parse('2026-12-01T00:00:00Z');
+
+  const single = buildSparklineModel({
+    tcg: { points: [{ ts: d0, date: '2026-12-01', price: 42, quantity: 3 }] },
+  });
+  assert.equal(single.dateTicks.length, 1);
+  assert.equal(single.dateTicks[0].label, 'Dec 1');
+  assert.equal(single.tcg.coords.length, 1);
+  assert.equal(single.tcg.coords[0].quantity, 3);
+
+  const shortSpan = buildSparklineModel({
+    tcg: {
+      points: [
+        { ts: d0, date: '2026-12-01', price: 42, quantity: 1 },
+        { ts: d0 + day, date: '2026-12-02', price: 44, quantity: 2 },
+      ],
+    },
+  });
+  assert.deepEqual(
+    shortSpan.dateTicks.map((t) => t.label),
+    ['Dec 1', 'Dec 2']
+  );
+
+  const normal = buildSparklineModel({
+    tcg: {
+      points: [
+        { ts: d0, date: '2026-12-01', price: 40, quantity: 5 },
+        { ts: d0 + 30 * day, date: '2026-12-31', price: 46, quantity: 4 },
+      ],
+    },
+  });
+  assert.equal(normal.dateTicks.length, 3);
+  assert.equal(normal.dateTicks[0].label, 'Dec 1');
+  assert.equal(normal.dateTicks[1].label, 'Dec 16');
+  assert.equal(normal.dateTicks[2].label, 'Dec 31');
+});
+
+test('resolveHistoryHover snaps to aligned pair, single series when far apart, and returns null when empty', () => {
+  const empty = buildSparklineModel({ tcg: null, mp: null });
+  assert.equal(resolveHistoryHover(empty, 100), null);
+
+  const day = 86_400_000;
+  const d0 = Date.parse('2026-12-01T00:00:00Z');
+  const model = buildSparklineModel({
+    tcg: {
+      points: [
+        { ts: d0, date: '2026-12-01', price: 40, quantity: 5 },
+        { ts: d0 + 10 * day, date: '2026-12-11', price: 44, quantity: 3 },
+        { ts: d0 + 20 * day, date: '2026-12-21', price: 42, quantity: 4 },
+      ],
+    },
+    mp: {
+      points: [
+        { ts: d0 + 10 * day, date: '2026-12-11', price: 47, quantity: 2 },
+        { ts: d0 + 20 * day, date: '2026-12-21', price: 46, quantity: 1 },
+      ],
+    },
+    width: 344,
+    height: 68,
+    padX: 6,
+    padY: 6,
+  });
+
+  // Hovering near middle date (aligned TCG + MP)
+  const both = resolveHistoryHover(model, model.tcg.coords[1].x);
+  assert.ok(both);
+  assert.equal(both.dateLabel, 'Dec 11');
+  assert.equal(both.tcg?.price, 44);
+  assert.equal(both.tcg?.quantity, 3);
+  assert.equal(both.mp?.price, 47);
+  assert.equal(both.mp?.quantity, 2);
+
+  // Hovering near first date (TCG only; MP is far away > 18px)
+  const tcgOnly = resolveHistoryHover(model, model.tcg.coords[0].x);
+  assert.ok(tcgOnly);
+  assert.equal(tcgOnly.dateLabel, 'Dec 1');
+  assert.equal(tcgOnly.tcg?.price, 40);
+  assert.equal(tcgOnly.mp, null);
+
+  // Hovering explicitly on MP-only coordinate with a distant TCG point
+  const sparseModel = buildSparklineModel({
+    tcg: { points: [{ ts: d0, date: '2026-12-01', price: 40, quantity: 2 }] },
+    mp: { points: [{ ts: d0 + 20 * day, date: '2026-12-21', price: 45, quantity: 1 }] },
+    width: 344,
+    height: 68,
+    padX: 6,
+    padY: 6,
+  });
+  const mpOnly = resolveHistoryHover(sparseModel, sparseModel.mp.coords[0].x);
+  assert.ok(mpOnly);
+  assert.equal(mpOnly.dateLabel, 'Dec 21');
+  assert.equal(mpOnly.tcg, null);
+  assert.equal(mpOnly.mp?.price, 45);
 });
