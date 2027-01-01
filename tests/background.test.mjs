@@ -6,6 +6,7 @@ import {
   ensureManaPoolCatalog,
   ensureCardKingdomCatalog,
   fetchTcgplayerDepth,
+  getTcgplayerSellerInventory,
   getPriceHistory,
   getComparison,
   getSourcingOffers,
@@ -240,7 +241,10 @@ test('getComparison degrades gracefully when TCGplayer details returns HTTP 500'
   assert.match(result.tcgError, /HTTP 500/);
   assert.equal(result.manapool.lowPrice, 39.98);
   assert.equal(result.tcgplayerDepth.listings.lowestTotalPrice, 42);
-  assert.equal(result.sellerInventory.tcgplayer.status, 'signed_out');
+  assert.equal(result.sellerInventory.tcgplayer, null);
+  assert.equal(result.tcgInventoryPending, true);
+  const tcgInv = await getTcgplayerSellerInventory(238746, false);
+  assert.equal(tcgInv.status, 'signed_out');
 });
 
 test('getComparison still fetches Mana Pool sales when product is mp_not_in_export', async () => {
@@ -395,13 +399,21 @@ test('getComparison populates sellerInventory for both TCGplayer and Mana Pool',
 
   const result = await getComparison('https://www.tcgplayer.com/product/238746/test', false);
   assert.equal(result.status, 'ok');
-  assert.equal(result.sellerInventory.tcgplayer.status, 'listed');
-  assert.equal(result.sellerInventory.tcgplayer.quantity, 11);
-  assert.equal(result.sellerInventory.tcgplayer.landedPrice, 12.6);
+  assert.equal(result.sellerInventory.tcgplayer, null);
+  assert.equal(result.tcgInventoryPending, true);
   assert.equal(result.sellerInventory.manapool.status, 'listed');
   assert.equal(result.sellerInventory.manapool.quantity, 4);
   assert.equal(result.sellerInventory.manapool.landedPrice, 19.99);
   assert.equal(result.manapoolSealedId, '4278c6c0-f7ca-5c8b-abfc-5a4537315a22');
+
+  const tcgInv = await getTcgplayerSellerInventory(238746, false);
+  assert.equal(tcgInv.status, 'listed');
+  assert.equal(tcgInv.quantity, 11);
+  assert.equal(tcgInv.landedPrice, 12.6);
+
+  const cachedResult = await getComparison('https://www.tcgplayer.com/product/238746/test', false);
+  assert.equal(cachedResult.tcgInventoryPending, false);
+  assert.equal(cachedResult.sellerInventory.tcgplayer.quantity, 11);
 });
 
 test('getPriceHistory fetches in parallel, caches 1M, reuses 1Y MP rows for 3M/6M, and degrades gracefully', async () => {
@@ -1111,13 +1123,13 @@ test('global TCGplayer signed-out short-circuit skips repeat login fetches and c
     return makeJsonResponse({ results: [{ totalResults: 0, results: [] }] });
   };
 
-  await getComparison('https://www.tcgplayer.com/product/100001', false);
-  await getComparison('https://www.tcgplayer.com/product/100002', false);
-  await getComparison('https://www.tcgplayer.com/product/100003', false);
+  await getTcgplayerSellerInventory(100001, false);
+  await getTcgplayerSellerInventory(100002, false);
+  await getTcgplayerSellerInventory(100003, false);
   assert.equal(storeCalls, 1, 'subsequent products should short-circuit while signed_out TTL is active');
 
   // Manual refresh clears the short-circuit
-  await getComparison('https://www.tcgplayer.com/product/100003', true);
+  await getTcgplayerSellerInventory(100003, true);
   assert.equal(storeCalls, 2);
 });
 
@@ -1156,6 +1168,261 @@ test('getSourcingSettings caches in memory and invalidates on saveSourcingSettin
   assert.equal(getCalls, 1, 'saveSourcingSettings should update in-memory cache directly');
   assert.equal(s3.stores[0].domain, 'b.myshopify.com');
 });
+
+test('getComparison starts Mana Pool __data.json in parallel with catalog and parallelizes recent sales via slug->id map', async () => {
+  resetCachesForTesting();
+  const mockStore = createMockChromeStorage();
+  const sessionStore = {};
+  globalThis.chrome = {
+    storage: {
+      ...mockStore.storage,
+      session: {
+        async get(key) {
+          if (typeof key === 'string') return { [key]: sessionStore[key] };
+          return { ...sessionStore };
+        },
+        async set(obj) {
+          Object.assign(sessionStore, obj);
+        },
+        async remove(key) {
+          delete sessionStore[key];
+        },
+      },
+    },
+  };
+
+  const ndjson = JSON.stringify({
+    type: 'data',
+    nodes: [
+      {
+        type: 'data',
+        data: [{ product: 1, listings: 2 }, { id: 3 }, [], 'sealed-uuid-par-1'],
+      },
+    ],
+  });
+
+  const startTimes = {};
+  let resolveCatalog;
+  const catalogGate = new Promise((r) => { resolveCatalog = r; });
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api/v1/prices/sealed')) {
+      startTimes.catalog = Date.now();
+      await catalogGate;
+      return makeJsonResponse({
+        data: [
+          {
+            product_id: 'mp-1',
+            tcgplayer_product_id: 238746,
+            name: 'AFR Pack',
+            url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+            low_price: 3998,
+          },
+        ],
+      });
+    }
+    if (u.includes('/__data.json')) {
+      startTimes.mpDepth = Date.now();
+      // Once __data.json starts, unblock catalog to prove parallelism
+      resolveCatalog();
+      return new Response(ndjson, { status: 200 });
+    }
+    if (u.includes('recent_sales_sealed')) {
+      startTimes.mpSales = Date.now();
+      return makeJsonResponse([]);
+    }
+    if (u.includes('/details')) {
+      return makeJsonResponse({ productId: 238746, productName: 'AFR Pack', sealed: true });
+    }
+    return makeJsonResponse({ results: [{ totalResults: 0, results: [] }], data: [] });
+  };
+
+  const first = await getComparison('https://manapool.com/sealed/afr/collector-booster-pack', false);
+  assert.equal(first.status, 'ok');
+  assert.ok(startTimes.mpDepth != null, '__data.json should have started before catalog resolved');
+  await flushSessionPersistForTesting();
+
+  // Simulate service worker restart: clear memory caches only and verify slug->id hydrates
+  resetMemoryCachesOnlyForTesting();
+  let salesStartedBeforeDepthEnded = false;
+  let depthFinished = false;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api/v1/prices/sealed')) {
+      return makeJsonResponse({
+        data: [
+          {
+            product_id: 'mp-1',
+            tcgplayer_product_id: 238746,
+            name: 'AFR Pack',
+            url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+            low_price: 3998,
+          },
+        ],
+      });
+    }
+    if (u.includes('/__data.json')) {
+      await new Promise((r) => setTimeout(r, 60));
+      depthFinished = true;
+      return new Response(ndjson, { status: 200 });
+    }
+    if (u.includes('recent_sales_sealed')) {
+      salesStartedBeforeDepthEnded = !depthFinished;
+      return makeJsonResponse([]);
+    }
+    if (u.includes('/details')) {
+      return makeJsonResponse({ productId: 238746, productName: 'AFR Pack', sealed: true });
+    }
+    return makeJsonResponse({ results: [{ totalResults: 0, results: [] }], data: [] });
+  };
+
+  await getComparison('https://manapool.com/sealed/afr/collector-booster-pack', true);
+  assert.equal(
+    salesStartedBeforeDepthEnded,
+    true,
+    'recent_sales_sealed should launch in parallel with __data.json after slug->id is persisted'
+  );
+});
+
+test('getComparison with prefetchPhase2 warms TCG/MP 1M history and sourcing without blocking', async () => {
+  resetCachesForTesting();
+  const mockStore = createMockChromeStorage();
+  globalThis.chrome = { storage: mockStore.storage };
+
+  await saveSourcingSettings({
+    stores: [{ id: 's1', name: 'Shop', domain: 'shop.example', enabled: true, freeShipThreshold: 0, flatShipping: 0, currency: 'USD' }],
+    direct: { cardKingdom: { enabled: false }, forgeAndFire: { enabled: false } },
+    ebay: { enabled: false },
+    serpapi: { enabled: false },
+  });
+
+  const seen = new Set();
+  const ndjson = JSON.stringify({
+    type: 'data',
+    nodes: [{ type: 'data', data: [{ product: 1, listings: 2 }, { id: 3 }, [], 'sealed-uuid-pf2'] }],
+  });
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api/v1/prices/sealed')) {
+      return makeJsonResponse({
+        data: [
+          {
+            product_id: 'mp-1',
+            tcgplayer_product_id: 238746,
+            name: 'AFR Collector Pack',
+            url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+            low_price: 3998,
+          },
+        ],
+      });
+    }
+    if (u.includes('/__data.json')) return new Response(ndjson, { status: 200 });
+    if (u.includes('infinite-api.tcgplayer.com/price/history/')) {
+      seen.add('tcgHistory');
+      return makeJsonResponse({ count: 0, result: [] });
+    }
+    if (u.includes('recent_sales_sealed') && u.includes('created_at=gte.')) {
+      seen.add('mpHistory');
+      return makeJsonResponse([]);
+    }
+    if (u.includes('shop.example/search/suggest.json')) {
+      seen.add('sourcing');
+      return makeJsonResponse({ resources: { results: { products: [] } } });
+    }
+    if (u.includes('store.tcgplayer.com')) {
+      seen.add('tcgInventory');
+      return new Response('<html>login</html>', { status: 401 });
+    }
+    if (u.includes('/details')) {
+      return makeJsonResponse({ productId: 238746, productName: 'AFR Collector Pack', sealed: true });
+    }
+    return makeJsonResponse({ results: [{ totalResults: 0, results: [] }], data: [] });
+  };
+
+  await getComparison('https://www.tcgplayer.com/product/238746', false, { prefetchPhase2: true });
+  await new Promise((r) => setTimeout(r, 30));
+
+  assert.equal(seen.has('tcgHistory'), true);
+  assert.equal(seen.has('mpHistory'), true);
+  assert.equal(seen.has('sourcing'), true);
+  assert.equal(seen.has('tcgInventory'), true);
+});
+
+test('getSourcingOffers supports soft deadline, shared liveState, onUpdate, and adaptive store cooldown', async () => {
+  resetCachesForTesting();
+  const mockStore = createMockChromeStorage();
+  globalThis.chrome = { storage: mockStore.storage };
+
+  await saveSourcingSettings({
+    stores: [
+      { id: 'fast', name: 'Fast Shop', domain: 'fast.example', enabled: true, freeShipThreshold: 0, flatShipping: 0, currency: 'USD' },
+      { id: 'slow', name: 'Slow Winner', domain: 'slow.example', enabled: true, freeShipThreshold: 0, flatShipping: 0, currency: 'USD' },
+      { id: 'bad', name: 'Bad Shop', domain: 'bad.example', enabled: true, freeShipThreshold: 0, flatShipping: 0, currency: 'USD' },
+    ],
+    direct: { cardKingdom: { enabled: false }, forgeAndFire: { enabled: false } },
+    ebay: { enabled: false },
+    serpapi: { enabled: false },
+  });
+
+  let badCalls = 0;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('fast.example')) {
+      await new Promise((r) => setTimeout(r, 20));
+      return makeJsonResponse({
+        resources: { results: { products: [{ title: 'AFR Box', price: '35.00', available: true, url: '/p/fast' }] } },
+      });
+    }
+    if (u.includes('slow.example')) {
+      await new Promise((r) => setTimeout(r, 150));
+      return makeJsonResponse({
+        resources: { results: { products: [{ title: 'AFR Box', price: '28.00', available: true, url: '/p/slow' }] } },
+      });
+    }
+    if (u.includes('bad.example')) {
+      badCalls += 1;
+      throw new Error('timeout');
+    }
+    return makeJsonResponse({});
+  };
+
+  // Start a warming call (no deadline) first, then join with a soft deadline to verify shared liveState
+  const warmPromise = getSourcingOffers({ productName: 'AFR Box', referenceLow: 40 });
+  let updatedResult = null;
+  const interim = await getSourcingOffers({
+    productName: 'AFR Box',
+    referenceLow: 40,
+    softDeadlineMs: 70,
+    onUpdate: (res) => { updatedResult = res; },
+  });
+
+  assert.equal(interim.partial, true);
+  assert.equal(interim.offers.length, 1);
+  assert.equal(interim.offers[0].landedPrice, 35);
+
+  await warmPromise;
+  await new Promise((r) => setTimeout(r, 20));
+  assert.ok(updatedResult, 'onUpdate should fire when slower stores settle');
+  assert.equal(updatedResult.partial, false);
+  assert.equal(updatedResult.offers[0].landedPrice, 28);
+  assert.equal(updatedResult.offers[1].landedPrice, 35);
+  assert.equal(badCalls, 1);
+
+  // Trigger a second failure on bad.example to cross STORE_FAILURE_THRESHOLD = 2
+  await getSourcingOffers({ productName: 'AFR Box Two', referenceLow: 40 });
+  assert.equal(badCalls, 2);
+
+  // Third product should skip bad.example due to cooldown
+  const third = await getSourcingOffers({ productName: 'AFR Box Three', referenceLow: 40 });
+  assert.equal(badCalls, 2, 'bad.example should be skipped during cooldown');
+  assert.equal(third.failedStores.includes('Bad Shop'), true);
+
+  // forceRefresh bypasses cooldown
+  await getSourcingOffers({ productName: 'AFR Box Three', referenceLow: 40, forceRefresh: true });
+  assert.equal(badCalls, 3, 'forceRefresh should bypass store cooldown');
+});
+
 
 
 
