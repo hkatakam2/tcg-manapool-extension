@@ -4,12 +4,17 @@ import {
   TtlCache,
   rebuildIndexes,
   ensureManaPoolCatalog,
+  ensureCardKingdomCatalog,
   fetchTcgplayerDepth,
   getPriceHistory,
   getComparison,
   getSourcingOffers,
+  getSourcingSettings,
   saveSourcingSettings,
   resetCachesForTesting,
+  resetMemoryCachesOnlyForTesting,
+  flushSessionPersistForTesting,
+  flushBackgroundRefreshesForTesting,
 } from '../background.js';
 
 function createMockChromeStorage() {
@@ -132,10 +137,12 @@ test('ensureManaPoolCatalog handles 304 Not Modified and persists to chrome.stor
   mockChrome.store.mpSealedCatalog.fetchedAt = 0;
 
   const second = await ensureManaPoolCatalog(false);
+  await flushBackgroundRefreshesForTesting();
   assert.equal(calls, 2);
   assert.equal(lastIfNoneMatch, '"etag-v1"');
   assert.equal(second.items.length, 1);
   assert.ok(second.fetchedAt > 0);
+  assert.ok(mockChrome.store.mpSealedCatalog.fetchedAt > 0);
 });
 
 test('fetchTcgplayerDepth caches listings and latestSales independently', async () => {
@@ -960,6 +967,196 @@ test('getSourcingOffers fetches Card Kingdom catalog once (cached 15m), parses F
   assert.equal(blb.offers[0].landedPrice, 139.99);
   assert.equal(blb.failedStores.length, 0);
 });
+
+test('ensureCardKingdomCatalog supports SWR, ETag/304, and synchronous forceRefresh', async () => {
+  resetCachesForTesting();
+  const mockChrome = createMockChromeStorage();
+  globalThis.chrome = { storage: mockChrome.storage };
+
+  let calls = 0;
+  let lastIfNoneMatch = null;
+  globalThis.fetch = async (_url, opts = {}) => {
+    calls += 1;
+    lastIfNoneMatch = opts.headers?.['If-None-Match'] ?? null;
+    if (calls === 1) {
+      return makeJsonResponse(
+        {
+          meta: { base_url: 'https://www.cardkingdom.com/' },
+          data: [{ id: 1, name: 'Play Booster Box', edition: 'Foundations', qty_retail: 5, price_retail: '129.99', url: 'catalog/fdn' }],
+        },
+        { headers: { etag: '"ck-v1"' } }
+      );
+    }
+    if (calls === 2) {
+      return new Response(null, { status: 304 });
+    }
+    return makeJsonResponse(
+      {
+        meta: { base_url: 'https://www.cardkingdom.com/' },
+        data: [{ id: 1, name: 'Play Booster Box', edition: 'Foundations', qty_retail: 2, price_retail: '134.99', url: 'catalog/fdn' }],
+      },
+      { headers: { etag: '"ck-v2"' } }
+    );
+  };
+
+  // Cold fetch populates catalog + etag + index (index is NOT persisted to storage)
+  const first = await ensureCardKingdomCatalog(false);
+  assert.equal(calls, 1);
+  assert.equal(first.etag, '"ck-v1"');
+  assert.ok(first.index?.byToken instanceof Map);
+  assert.equal(mockChrome.store.ckSealedCatalog.index, undefined);
+
+  // Expire cached timestamp and verify SWR returns stale immediately while revalidating with If-None-Match
+  resetMemoryCachesOnlyForTesting();
+  mockChrome.store.ckSealedCatalog.fetchedAt = 0;
+  const stale = await ensureCardKingdomCatalog(false);
+  assert.equal(stale.fetchedAt, 0);
+  await flushBackgroundRefreshesForTesting();
+  assert.equal(calls, 2);
+  assert.equal(lastIfNoneMatch, '"ck-v1"');
+  assert.ok(mockChrome.store.ckSealedCatalog.fetchedAt > 0);
+
+  // forceRefresh=true awaits fresh data synchronously
+  const forced = await ensureCardKingdomCatalog(true);
+  assert.equal(calls, 3);
+  assert.equal(forced.etag, '"ck-v2"');
+  assert.equal(forced.data[0].price_retail, '134.99');
+});
+
+test('chrome.storage.session hydrates warm product caches and ebayTokenState across worker restart', async () => {
+  const localStore = {};
+  const sessionStore = {};
+  globalThis.chrome = {
+    storage: {
+      local: {
+        async get(key) { return { [key]: localStore[key] }; },
+        async set(obj) { Object.assign(localStore, obj); },
+      },
+      session: {
+        async get(key) { return { [key]: sessionStore[key] }; },
+        async set(obj) { Object.assign(sessionStore, obj); },
+        async remove(key) { delete sessionStore[key]; },
+      },
+    },
+  };
+  resetCachesForTesting();
+
+  localStore.sourcingSettings = {
+    stores: [{ id: 's1', name: 'Test', domain: 'test.myshopify.com', enabled: true, freeShipThreshold: 150, flatShipping: 9.99, currency: 'USD' }],
+    ebay: { enabled: true, clientId: 'cid', clientSecret: 'csec', minFeedbackPct: 99, minFeedbackScore: 100, requireTopRated: false, pastSellers: [] },
+    serpapi: { enabled: false },
+    direct: { cardKingdom: { enabled: false }, forgeAndFire: { enabled: false } },
+  };
+  localStore.mpSealedCatalog = {
+    fetchedAt: Date.now(),
+    asOf: '2026-12-31T00:00:00Z',
+    etag: '"mp-v1"',
+    items: [],
+  };
+
+  let oauthCalls = 0;
+  let detailsCalls = 0;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api.ebay.com/identity/v1/oauth2/token')) {
+      oauthCalls += 1;
+      return makeJsonResponse({ access_token: 'tok-abc', expires_in: 7200 });
+    }
+    if (u.includes('/details')) {
+      detailsCalls += 1;
+      return makeJsonResponse({ productId: 238746, productName: 'AFR Pack', sealed: true, lowestPrice: 40 });
+    }
+    if (u.includes('/listings')) {
+      return makeJsonResponse({ results: [{ totalResults: 0, results: [] }] });
+    }
+    if (u.includes('store.tcgplayer.com')) {
+      return new Response('<html>login</html>', { status: 401 });
+    }
+    return makeJsonResponse({ itemSummaries: [], resources: { results: { products: [] } } });
+  };
+
+  await getComparison('https://www.tcgplayer.com/product/238746', false);
+  await getSourcingOffers({ productName: 'AFR Pack', referenceLow: 40 });
+  await flushSessionPersistForTesting();
+
+  assert.equal(detailsCalls, 1);
+  assert.equal(oauthCalls, 1);
+
+  // Simulate MV3 idle termination (wipe memory only, keep session storage)
+  resetMemoryCachesOnlyForTesting();
+
+  await getComparison('https://www.tcgplayer.com/product/238746', false);
+  await getSourcingOffers({ productName: 'AFR Pack', referenceLow: 40 });
+
+  assert.equal(detailsCalls, 1, 'should reuse hydrated tcgCache');
+  assert.equal(oauthCalls, 1, 'should reuse hydrated ebayTokenState');
+});
+
+test('global TCGplayer signed-out short-circuit skips repeat login fetches and clears on forceRefresh', async () => {
+  resetCachesForTesting();
+  const mockChrome = createMockChromeStorage();
+  mockChrome.store.mpSealedCatalog = { fetchedAt: Date.now(), items: [] };
+  globalThis.chrome = { storage: mockChrome.storage };
+
+  let storeCalls = 0;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('store.tcgplayer.com/admin/product/manage/')) {
+      storeCalls += 1;
+      return new Response('<html>login</html>', { status: 401 });
+    }
+    if (u.includes('/details')) {
+      return makeJsonResponse({ productId: 1, productName: 'Box', sealed: true, lowestPrice: 100 });
+    }
+    return makeJsonResponse({ results: [{ totalResults: 0, results: [] }] });
+  };
+
+  await getComparison('https://www.tcgplayer.com/product/100001', false);
+  await getComparison('https://www.tcgplayer.com/product/100002', false);
+  await getComparison('https://www.tcgplayer.com/product/100003', false);
+  assert.equal(storeCalls, 1, 'subsequent products should short-circuit while signed_out TTL is active');
+
+  // Manual refresh clears the short-circuit
+  await getComparison('https://www.tcgplayer.com/product/100003', true);
+  assert.equal(storeCalls, 2);
+});
+
+test('getSourcingSettings caches in memory and invalidates on saveSourcingSettings', async () => {
+  resetCachesForTesting();
+  let getCalls = 0;
+  const store = {
+    sourcingSettings: {
+      stores: [{ id: 's1', name: 'A', domain: 'a.myshopify.com', enabled: true, freeShipThreshold: 100, flatShipping: 5, currency: 'USD' }],
+    },
+  };
+  globalThis.chrome = {
+    storage: {
+      local: {
+        async get(key) {
+          getCalls += 1;
+          return { [key]: store[key] };
+        },
+        async set(obj) {
+          Object.assign(store, obj);
+        },
+      },
+    },
+  };
+
+  const s1 = await getSourcingSettings();
+  const s2 = await getSourcingSettings();
+  assert.equal(getCalls, 1);
+  assert.equal(s1.stores[0].domain, 'a.myshopify.com');
+  assert.equal(s2.stores[0].domain, 'a.myshopify.com');
+
+  await saveSourcingSettings({
+    stores: [{ id: 's2', name: 'B', domain: 'b.myshopify.com', enabled: true, freeShipThreshold: 150, flatShipping: 8, currency: 'USD' }],
+  });
+  const s3 = await getSourcingSettings();
+  assert.equal(getCalls, 1, 'saveSourcingSettings should update in-memory cache directly');
+  assert.equal(s3.stores[0].domain, 'b.myshopify.com');
+});
+
 
 
 

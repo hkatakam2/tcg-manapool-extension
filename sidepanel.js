@@ -13,18 +13,73 @@ import {
   resolveHistoryHover,
 } from './lib/history.js';
 import { escapeHtml, safeHttpUrl } from './lib/format.js';
+import { parseProductUrl } from './lib/urls.js';
 
 const HISTORY_WINDOW_KEYS = ['1M', '3M', '6M', '1Y'];
+const SKELETON_DELAY_MS = 90;
+const PANEL_CACHE_MAX_ENTRIES = 25;
+const PANEL_CACHE_TTL_MS = 2 * 60 * 1000;
 
 const TEST_TCG_URL =
   'https://www.tcgplayer.com/product/238746/magic-adventures-in-the-forgotten-realms-adventures-in-the-forgotten-realms-collector-booster-pack?Language=English';
 const TEST_MP_URL = 'https://manapool.com/sealed/afr/collector-booster-pack';
+
+const panelCache = new Map(); // canonicalUrl -> { comparison, historyByWindow, sourcing, selectedHistoryWindow, fetchedAt }
+
+function getCanonicalUrl(url) {
+  return parseProductUrl(url).canonicalUrl || null;
+}
+
+function getUrlIdentity(url) {
+  return getCanonicalUrl(url) || (url || '');
+}
+
+function readPanelCache(canonicalUrl) {
+  if (!canonicalUrl) return null;
+  const entry = panelCache.get(canonicalUrl);
+  if (!entry) return null;
+  if (Date.now() - entry.fetchedAt >= PANEL_CACHE_TTL_MS) {
+    panelCache.delete(canonicalUrl);
+    return null;
+  }
+  // Refresh LRU order
+  panelCache.delete(canonicalUrl);
+  panelCache.set(canonicalUrl, entry);
+  return entry;
+}
+
+function writePanelCache(canonicalUrl, entry) {
+  if (!canonicalUrl || !entry) return;
+  if (panelCache.has(canonicalUrl)) {
+    panelCache.delete(canonicalUrl);
+  }
+  while (panelCache.size >= PANEL_CACHE_MAX_ENTRIES) {
+    const oldestKey = panelCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    panelCache.delete(oldestKey);
+  }
+  panelCache.set(canonicalUrl, entry);
+}
+
+function syncCurrentToPanelCache() {
+  const canonicalUrl = getCanonicalUrl(state.currentUrl);
+  if (!canonicalUrl || !state.comparison) return;
+  writePanelCache(canonicalUrl, {
+    comparison: state.comparison,
+    historyByWindow: { ...state.historyByWindow },
+    sourcing: state.sourcing,
+    selectedHistoryWindow: state.selectedHistoryWindow,
+    fetchedAt: state.comparison.fetchedAt || Date.now(),
+  });
+}
 
 const state = {
   currentUrl: '',
   windowId: null,
   comparison: null,
   loading: false,
+  pendingLoad: false,
+  skeletonTimer: null,
   error: null,
   requestSeq: 0,
   historySeq: 0,
@@ -38,6 +93,28 @@ const state = {
   serpapiScanning: false,
   currentSparklineModel: null,
 };
+
+let hoverDomRefs = null;
+let lastHoverKey = null;
+let hoverRafId = null;
+let pendingHoverClientX = null;
+
+function invalidateHoverCache() {
+  if (hoverRafId != null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(hoverRafId);
+  }
+  hoverRafId = null;
+  pendingHoverClientX = null;
+  hoverDomRefs = null;
+  lastHoverKey = null;
+}
+
+function clearSkeletonTimer() {
+  if (state.skeletonTimer != null) {
+    clearTimeout(state.skeletonTimer);
+    state.skeletonTimer = null;
+  }
+}
 
 const contentEl = document.getElementById('content');
 const sitePillEl = document.getElementById('site-pill');
@@ -126,6 +203,7 @@ async function loadHistory(windowKey = '1M', forceRefresh = false) {
     if (!response?.ok) return;
 
     state.historyByWindow[windowKey] = response.result;
+    syncCurrentToPanelCache();
   } catch {
     if (seq !== state.historySeq) return;
   } finally {
@@ -181,6 +259,7 @@ async function loadSourcing(forceRefresh = false) {
       throw new Error(response?.error || 'Failed to load sourcing offers');
     }
     state.sourcing = response.result;
+    syncCurrentToPanelCache();
   } catch (err) {
     if (seq !== state.sourcingSeq) return;
     state.sourcingError = err?.message || 'Unexpected error';
@@ -211,6 +290,7 @@ async function triggerSerpApiScan() {
     if (seq !== state.sourcingSeq) return;
     if (response?.ok && response.result) {
       state.sourcing = response.result;
+      syncCurrentToPanelCache();
     }
   } catch {
     // Keep existing Shopify/eBay results intact on scan error
@@ -226,8 +306,51 @@ async function loadForUrl(url, forceRefresh = false) {
   const seq = ++state.requestSeq;
   state.historySeq += 1;
   state.sourcingSeq += 1;
+  clearSkeletonTimer();
+  invalidateHoverCache();
   state.currentUrl = url || '';
-  state.loading = true;
+  const canonicalUrl = getCanonicalUrl(state.currentUrl);
+
+  if (forceRefresh && canonicalUrl) {
+    panelCache.delete(canonicalUrl);
+  }
+
+  if (!forceRefresh && canonicalUrl) {
+    const cached = readPanelCache(canonicalUrl);
+    if (cached) {
+      state.pendingLoad = false;
+      state.loading = false;
+      state.error = null;
+      state.comparison = cached.comparison;
+      state.historyByWindow = { ...cached.historyByWindow };
+      state.historyLoading = {};
+      state.selectedHistoryWindow = cached.selectedHistoryWindow || '1M';
+      state.sourcing = cached.sourcing || null;
+      state.sourcingLoading = false;
+      state.sourcingError = null;
+      state.serpapiScanning = false;
+      state.currentSparklineModel = null;
+      refreshBtn.classList.remove('spinning');
+      render();
+
+      if (
+        cached.comparison &&
+        cached.comparison.status !== 'unsupported_page' &&
+        cached.comparison.status !== 'not_sealed'
+      ) {
+        if (!state.historyByWindow['1M']) {
+          loadHistory('1M', false);
+        }
+        if (!state.sourcing) {
+          loadSourcing(false);
+        }
+      }
+      return;
+    }
+  }
+
+  state.pendingLoad = true;
+  state.loading = false;
   state.error = null;
   state.historyByWindow = {};
   state.historyLoading = {};
@@ -238,7 +361,15 @@ async function loadForUrl(url, forceRefresh = false) {
   state.serpapiScanning = false;
   state.currentSparklineModel = null;
   if (forceRefresh) refreshBtn.classList.add('spinning');
-  render();
+
+  state.skeletonTimer = setTimeout(() => {
+    state.skeletonTimer = null;
+    if (seq === state.requestSeq && state.pendingLoad) {
+      state.loading = true;
+      render();
+    }
+  }, SKELETON_DELAY_MS);
+  state.skeletonTimer.unref?.();
 
   let loadedComparison = null;
   try {
@@ -256,11 +387,14 @@ async function loadForUrl(url, forceRefresh = false) {
 
     state.comparison = response.result;
     loadedComparison = response.result;
+    syncCurrentToPanelCache();
   } catch (err) {
     if (seq !== state.requestSeq) return;
     state.error = err?.message || 'Unexpected error';
   } finally {
     if (seq === state.requestSeq) {
+      clearSkeletonTimer();
+      state.pendingLoad = false;
       state.loading = false;
       refreshBtn.classList.remove('spinning');
       render();
@@ -938,6 +1072,7 @@ function renderHistoryStatsCol(stats, label, extraClass = '') {
 }
 
 function renderHistoryBodyInner() {
+  invalidateHoverCache();
   const winKey = state.selectedHistoryWindow;
   const data = state.historyByWindow[winKey] || null;
   const isLoading = Boolean(state.historyLoading[winKey]);
@@ -997,66 +1132,105 @@ function formatHoverColHtml(point, cls) {
   return `<strong class="hover-date">${escapeHtml(dateLabel)}</strong><span class="${cls}">${fmtMoney(point.price)}${qtyText}</span>`;
 }
 
-function clearHistoryHover() {
-  const layer = document.getElementById('history-hover-layer');
-  if (layer) layer.classList.add('hidden');
-  const tcgDot = document.getElementById('history-dot-tcg');
-  if (tcgDot) tcgDot.classList.add('hidden');
-  const mpDot = document.getElementById('history-dot-mp');
-  if (mpDot) mpDot.classList.add('hidden');
-  const tcgCol = document.getElementById('history-hover-tcg');
-  if (tcgCol) tcgCol.innerHTML = '<span>Hover chart</span>';
-  const mpCol = document.getElementById('history-hover-mp');
-  if (mpCol) mpCol.innerHTML = '<span>Date · price · qty</span>';
+function getHoverDomRefs() {
+  if (hoverDomRefs && hoverDomRefs.svg && hoverDomRefs.svg.isConnected !== false) {
+    return hoverDomRefs;
+  }
+  const svg = document.getElementById('history-sparkline-svg');
+  if (!svg) return null;
+  hoverDomRefs = {
+    svg,
+    rect: svg.getBoundingClientRect(),
+    layer: document.getElementById('history-hover-layer'),
+    crosshair: document.getElementById('history-crosshair'),
+    tcgDot: document.getElementById('history-dot-tcg'),
+    mpDot: document.getElementById('history-dot-mp'),
+    tcgCol: document.getElementById('history-hover-tcg'),
+    mpCol: document.getElementById('history-hover-mp'),
+  };
+  return hoverDomRefs;
 }
 
-function applyHistoryHover(event) {
-  const model = state.currentSparklineModel;
-  const svg = document.getElementById('history-sparkline-svg');
-  if (!model?.hasData || !svg) return;
+function clearHistoryHover() {
+  if (hoverRafId != null && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(hoverRafId);
+  }
+  hoverRafId = null;
+  pendingHoverClientX = null;
+  if (lastHoverKey === null) return;
+  lastHoverKey = null;
 
-  const rect = svg.getBoundingClientRect();
+  const refs = hoverDomRefs || getHoverDomRefs();
+  if (!refs) return;
+  if (refs.layer) refs.layer.classList.add('hidden');
+  if (refs.tcgDot) refs.tcgDot.classList.add('hidden');
+  if (refs.mpDot) refs.mpDot.classList.add('hidden');
+  if (refs.tcgCol) refs.tcgCol.innerHTML = '<span>Hover chart</span>';
+  if (refs.mpCol) refs.mpCol.innerHTML = '<span>Date · price · qty</span>';
+}
+
+function flushHistoryHover() {
+  const model = state.currentSparklineModel;
+  const clientX = pendingHoverClientX;
+  if (!model?.hasData || clientX == null) return;
+
+  const refs = getHoverDomRefs();
+  if (!refs?.svg) return;
+
+  const rect = refs.rect;
   if (!rect || rect.width <= 0) return;
 
-  const svgX = ((event.clientX - rect.left) / rect.width) * model.width;
+  const svgX = ((clientX - rect.left) / rect.width) * model.width;
   const hover = resolveHistoryHover(model, svgX);
   if (!hover) {
     clearHistoryHover();
     return;
   }
 
-  const layer = document.getElementById('history-hover-layer');
-  const crosshair = document.getElementById('history-crosshair');
-  const tcgDot = document.getElementById('history-dot-tcg');
-  const mpDot = document.getElementById('history-dot-mp');
-  const tcgCol = document.getElementById('history-hover-tcg');
-  const mpCol = document.getElementById('history-hover-mp');
+  const hoverKey = `${hover.x}|${hover.tcg?.ts ?? ''}|${hover.mp?.ts ?? ''}`;
+  if (hoverKey === lastHoverKey) {
+    return;
+  }
+  lastHoverKey = hoverKey;
 
-  if (crosshair) {
-    crosshair.setAttribute('x1', String(hover.x));
-    crosshair.setAttribute('x2', String(hover.x));
+  if (refs.crosshair) {
+    refs.crosshair.setAttribute('x1', String(hover.x));
+    refs.crosshair.setAttribute('x2', String(hover.x));
   }
-  if (tcgDot) {
+  if (refs.tcgDot) {
     if (hover.tcg) {
-      tcgDot.setAttribute('cx', String(hover.tcg.x));
-      tcgDot.setAttribute('cy', String(hover.tcg.y));
-      tcgDot.classList.remove('hidden');
+      refs.tcgDot.setAttribute('cx', String(hover.tcg.x));
+      refs.tcgDot.setAttribute('cy', String(hover.tcg.y));
+      refs.tcgDot.classList.remove('hidden');
     } else {
-      tcgDot.classList.add('hidden');
+      refs.tcgDot.classList.add('hidden');
     }
   }
-  if (mpDot) {
+  if (refs.mpDot) {
     if (hover.mp) {
-      mpDot.setAttribute('cx', String(hover.mp.x));
-      mpDot.setAttribute('cy', String(hover.mp.y));
-      mpDot.classList.remove('hidden');
+      refs.mpDot.setAttribute('cx', String(hover.mp.x));
+      refs.mpDot.setAttribute('cy', String(hover.mp.y));
+      refs.mpDot.classList.remove('hidden');
     } else {
-      mpDot.classList.add('hidden');
+      refs.mpDot.classList.add('hidden');
     }
   }
-  if (layer) layer.classList.remove('hidden');
-  if (tcgCol) tcgCol.innerHTML = formatHoverColHtml(hover.tcg, 'hover-tcg');
-  if (mpCol) mpCol.innerHTML = formatHoverColHtml(hover.mp, 'hover-mp');
+  if (refs.layer) refs.layer.classList.remove('hidden');
+  if (refs.tcgCol) refs.tcgCol.innerHTML = formatHoverColHtml(hover.tcg, 'hover-tcg');
+  if (refs.mpCol) refs.mpCol.innerHTML = formatHoverColHtml(hover.mp, 'hover-mp');
+}
+
+function applyHistoryHover(event) {
+  pendingHoverClientX = event.clientX;
+  if (typeof requestAnimationFrame !== 'function') {
+    flushHistoryHover();
+    return;
+  }
+  if (hoverRafId != null) return;
+  hoverRafId = requestAnimationFrame(() => {
+    hoverRafId = null;
+    flushHistoryHover();
+  });
 }
 
 function wireHistoryEvents() {
@@ -1309,6 +1483,7 @@ function renderComparison(c) {
 }
 
 function render() {
+  invalidateHoverCache();
   updateSitePill();
   updateFooter();
 
@@ -1353,9 +1528,11 @@ chrome.runtime.onMessage.addListener((message) => {
     return;
   }
   const nextUrl = message.url || '';
-  if (nextUrl !== state.currentUrl) {
-    loadForUrl(nextUrl, false);
+  if (getUrlIdentity(nextUrl) === getUrlIdentity(state.currentUrl)) {
+    state.currentUrl = nextUrl;
+    return;
   }
+  loadForUrl(nextUrl, false);
 });
 
 // Boot

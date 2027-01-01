@@ -8,7 +8,7 @@ import {
   extractManaPoolSellerInventory,
   formatMarketDeltaCue,
 } from '../lib/inventory.js';
-import { parseManaPoolDepthPayload } from '../lib/depth.js';
+import { parseManaPoolDepthPayload, parseManaPoolPageData } from '../lib/depth.js';
 
 function makeTcgManageHtml(searchResults) {
   return `
@@ -255,3 +255,24 @@ test('formatMarketDeltaCue returns At low, +$diff, or null appropriately', () =>
   assert.equal(formatMarketDeltaCue(null, 12.49), null);
   assert.equal(formatMarketDeltaCue(12.49, null), null);
 });
+
+test('single-pass parseManaPoolPageData session matches two-pass parseManaPoolSession', () => {
+  const sellerId = '11111111-2222-3333-4444-555555555555';
+  const ndjson = makeMpNdjson({
+    userId: sellerId,
+    isSeller: true,
+    sealedId: 'sealed-single-pass',
+    listings: [
+      { priceCents: 1500, quantityAvailable: 2, sellerId },
+      { priceCents: 1400, quantityAvailable: 1, sellerId: 'other-seller' },
+    ],
+  });
+
+  const parsed = parseManaPoolPageData(ndjson);
+  assert.deepEqual(parsed.session, parseManaPoolSession(ndjson));
+  assert.deepEqual(
+    extractManaPoolSellerInventory(parsed.session, parsed.depth, parsed.sealedMtgjsonId),
+    extractManaPoolSellerInventory(ndjson, parsed.depth, parsed.sealedMtgjsonId)
+  );
+});
+

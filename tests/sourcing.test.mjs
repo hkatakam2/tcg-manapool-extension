@@ -26,6 +26,7 @@ import {
   DEFAULT_DIRECT_PORTALS,
   mergeDirectPortalSettings,
   normalizeCardKingdomSealedCatalog,
+  buildCardKingdomCatalogIndex,
   parseBigCommerceSearchHtml,
 } from '../lib/sourcing.js';
 
@@ -595,5 +596,36 @@ test('sortAndAnnotateOffers deduplicates direct and SerpApi entries for the same
   assert.equal(deduped[1].storeName, 'Card Kingdom');
   assert.equal(deduped[1].landedPrice, 134.98);
 });
+
+test('buildCardKingdomCatalogIndex matches linear scan across diverse sealed product queries', () => {
+  const payload = {
+    meta: { base_url: 'https://www.cardkingdom.com/' },
+    data: [
+      { id: 1, name: 'Play Booster Box', edition: 'Foundations', qty_retail: 5, price_retail: '129.99', url: 'catalog/fdn-pbb' },
+      { id: 2, name: 'Play Booster Box (Japanese)', edition: 'Foundations', qty_retail: 5, price_retail: '119.99', url: 'catalog/fdn-pbb-jp' },
+      { id: 3, name: 'Collector Booster Pack', edition: 'Adventures in the Forgotten Realms', qty_retail: 3, price_retail: '39.99', url: 'catalog/afr-cbp' },
+      { id: 4, name: 'Collector Booster Box Case', edition: 'Modern Horizons 3', qty_retail: 2, price_retail: '1999.99', url: 'catalog/mh3-case' },
+      { id: 5, name: 'Collector Booster Display', edition: 'Modern Horizons 3', qty_retail: 4, price_retail: '349.99', url: 'catalog/mh3-cbd' },
+      { id: 6, name: 'Bundle', edition: 'Bloomburrow', qty_retail: 0, price_retail: '49.99', url: 'catalog/blb-oos' },
+      { id: 7, name: 'Gift Bundle', edition: 'Phyrexia All Will Be One', qty_retail: 2, price_retail: '89.99', url: 'catalog/one-gift' },
+    ],
+  };
+  const indexedPayload = { ...payload, index: buildCardKingdomCatalogIndex(payload) };
+  const queries = [
+    'Foundations Play Booster Box',
+    'Adventures in the Forgotten Realms Collector Booster Pack',
+    'Modern Horizons 3 Collector Booster Box',
+    'Bloomburrow Bundle',
+    'Phyrexia All Will Be One Gift Bundle',
+    'Nonexistent Set Draft Booster Box',
+  ];
+
+  for (const q of queries) {
+    const linear = normalizeCardKingdomSealedCatalog(payload, q).map((o) => `${o.title}|${o.landedPrice}|${o.url}`).sort();
+    const indexed = normalizeCardKingdomSealedCatalog(indexedPayload, q).map((o) => `${o.title}|${o.landedPrice}|${o.url}`).sort();
+    assert.deepEqual(indexed, linear, `parity mismatch for "${q}"`);
+  }
+});
+
 
 
