@@ -18,6 +18,11 @@ import {
   mergeEbaySettings,
   evaluateEbaySellerTrust,
   normalizeEbayItem,
+  DEFAULT_SERPAPI_CONFIG,
+  mergeSerpApiSettings,
+  parseSerpDeliveryCost,
+  evaluateSerpMerchantTrust,
+  normalizeSerpApiShoppingItem,
 } from '../lib/sourcing.js';
 
 test('DEFAULT_SHOPIFY_STORES seeds all 15 confirmed 1st-party Shopify portals', () => {
@@ -376,3 +381,78 @@ test('normalizeEbayItem filters auctions, non-US, untrusted sellers, and compute
     null
   );
 });
+
+test('mergeSerpApiSettings and parseSerpDeliveryCost handle defaults and delivery text', () => {
+  const defaults = mergeSerpApiSettings(null);
+  assert.equal(defaults.enabled, true);
+  assert.equal(defaults.apiKey, '');
+  assert.ok(defaults.trustedMerchants.includes('Best Buy'));
+  assert.ok(defaults.trustedMerchants.includes('Forge & Fire'));
+  assert.ok(defaults.trustedMerchants.includes('Card Kingdom'));
+  assert.equal(defaults.trustedMerchants.length, DEFAULT_SERPAPI_CONFIG.trustedMerchants.length);
+
+  const custom = mergeSerpApiSettings({
+    enabled: false,
+    apiKey: '  abc123  ',
+    trustedMerchants: ['Best Buy', 'bestbuy', 'GameStop'],
+  });
+  assert.equal(custom.enabled, false);
+  assert.equal(custom.apiKey, 'abc123');
+  assert.deepEqual(custom.trustedMerchants, ['Best Buy', 'GameStop']);
+
+  assert.equal(parseSerpDeliveryCost('Free delivery'), 0);
+  assert.equal(parseSerpDeliveryCost('+$7.99 shipping'), 7.99);
+  assert.equal(parseSerpDeliveryCost('$12.50 delivery'), 12.5);
+  assert.equal(parseSerpDeliveryCost(''), 0);
+});
+
+test('evaluateSerpMerchantTrust and normalizeSerpApiShoppingItem enforce 1P-only trust gate', () => {
+  const target = 'Foundations - Play Booster Box';
+
+  // Single-seller 1P stores accepted (including suffix variations)
+  assert.equal(evaluateSerpMerchantTrust({ source: 'Best Buy' }).merchantName, 'Best Buy');
+  assert.equal(evaluateSerpMerchantTrust({ source: 'Forge and Fire Gaming' }).merchantName, 'Forge & Fire');
+  assert.equal(evaluateSerpMerchantTrust({ source: 'Cape Fear' }).merchantName, 'Cape Fear Games');
+
+  // Unverified 3P marketplace on Amazon/Walmart silently dropped
+  assert.equal(evaluateSerpMerchantTrust({ source: 'Amazon' }).trusted, false);
+  assert.equal(evaluateSerpMerchantTrust({ source: 'Walmart', sold_by: 'BobCardsLLC' }).trusted, false);
+
+  // Explicit 1P sold_by accepted
+  assert.equal(evaluateSerpMerchantTrust({ source: 'Walmart', sold_by: 'Walmart.com' }).merchantName, 'Walmart.com');
+  assert.equal(evaluateSerpMerchantTrust({ source: 'Amazon', sold_by: 'Amazon.com' }).merchantName, 'Amazon.com');
+
+  // Valid normalized offer with paid delivery
+  const ok = normalizeSerpApiShoppingItem(
+    {
+      title: 'MTG Foundations Play Booster Box',
+      source: 'Card Kingdom',
+      extracted_price: 120.0,
+      delivery: '$9.99 delivery',
+      link: 'https://www.cardkingdom.com/mtg/foundations/play-booster-box',
+    },
+    target
+  );
+  assert.equal(ok.source, 'serpapi');
+  assert.equal(ok.storeName, 'Card Kingdom');
+  assert.equal(ok.trustTier, 'verified_1p');
+  assert.equal(ok.trustBadge, '✓');
+  assert.equal(ok.shippingPrice, 9.99);
+  assert.equal(ok.landedPrice, 129.99);
+
+  // Second-hand / used rejected
+  assert.equal(
+    normalizeSerpApiShoppingItem(
+      {
+        title: 'MTG Foundations Play Booster Box',
+        source: 'Best Buy',
+        extracted_price: 99.0,
+        second_hand_condition: 'Used',
+        link: 'https://www.bestbuy.com/site/123',
+      },
+      target
+    ),
+    null
+  );
+});
+

@@ -743,4 +743,129 @@ test('getSourcingOffers mints/caches eBay OAuth token, drops untrusted sellers, 
   assert.equal(browseCalls, 2);
 });
 
+test('getSourcingOffers never calls SerpApi automatically, scans on demand, filters 3P, and reuses 45-min cache', async () => {
+  resetCachesForTesting();
+  const mockChrome = createMockChromeStorage();
+  globalThis.chrome = { storage: mockChrome.storage };
+
+  await saveSourcingSettings({
+    stores: [
+      {
+        id: 'zulus-games',
+        name: 'Zulus Games',
+        domain: 'zulusgames.com',
+        enabled: true,
+        freeShipThreshold: 150,
+        flatShipping: 9.99,
+        currency: 'USD',
+      },
+    ],
+    ebay: {
+      enabled: false,
+      clientId: '',
+      clientSecret: '',
+      pastSellers: ['Amazing Plush'],
+      minFeedbackPct: 99.5,
+      minFeedbackScore: 1000,
+      requireTopRated: true,
+    },
+    serpapi: {
+      enabled: true,
+      apiKey: 'serp-test-key',
+      trustedMerchants: ['Best Buy', 'Forge & Fire', 'Card Kingdom'],
+    },
+  });
+
+  let serpCalls = 0;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('zulusgames.com')) {
+      return makeJsonResponse({
+        resources: {
+          results: {
+            products: [
+              {
+                title: 'MTG Foundations Play Booster Display',
+                price: '124.99',
+                available: true,
+                url: '/products/foundations-play',
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (u.includes('serpapi.com/search.json')) {
+      serpCalls += 1;
+      return makeJsonResponse({
+        shopping_results: [
+          {
+            // Unverified 3P Walmart -> must be dropped
+            title: 'MTG Foundations Play Booster Box',
+            source: 'Walmart',
+            extracted_price: 99.99,
+            delivery: 'Free delivery',
+            link: 'https://www.walmart.com/ip/123',
+          },
+          {
+            // Unknown merchant -> must be dropped
+            title: 'MTG Foundations Play Booster Box',
+            source: 'SketchyBoxDeals',
+            extracted_price: 105.0,
+            delivery: 'Free delivery',
+            link: 'https://sketchyboxdeals.example/box',
+          },
+          {
+            // Trusted 1P Best Buy -> kept!
+            title: 'Magic: The Gathering Foundations Play Booster Box',
+            source: 'Best Buy',
+            extracted_price: 119.99,
+            delivery: 'Free delivery',
+            link: 'https://www.bestbuy.com/site/fdn/123.p',
+          },
+        ],
+      });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  // Auto-load (runSerpApi: false) spends 0 SerpApi credits
+  const auto = await getSourcingOffers({
+    productName: 'Foundations - Play Booster Box',
+    referenceLow: 142.0,
+    runSerpApi: false,
+  });
+  assert.equal(serpCalls, 0);
+  assert.equal(auto.serpapiConfigured, true);
+  assert.equal(auto.serpapiScanned, false);
+  assert.equal(auto.offers.length, 1);
+  assert.equal(auto.offers[0].storeId, 'zulus-games');
+
+  // Explicit on-demand scan calls SerpApi once, drops 3P/untrusted, keeps Best Buy at #1
+  const scanned = await getSourcingOffers({
+    productName: 'Foundations - Play Booster Box',
+    referenceLow: 142.0,
+    runSerpApi: true,
+  });
+  assert.equal(serpCalls, 1);
+  assert.equal(scanned.serpapiScanned, true);
+  assert.equal(scanned.offers.length, 2);
+  assert.equal(scanned.offers[0].storeName, 'Best Buy');
+  assert.equal(scanned.offers[0].trustTier, 'verified_1p');
+  assert.equal(scanned.offers[0].landedPrice, 119.99);
+  assert.equal(scanned.offers[1].storeId, 'zulus-games');
+
+  // Subsequent auto-load reuses persistent 45-min cache (0 new SerpApi calls)
+  const autoCached = await getSourcingOffers({
+    productName: 'Foundations - Play Booster Box',
+    referenceLow: 142.0,
+    forceRefresh: true,
+    runSerpApi: false,
+  });
+  assert.equal(serpCalls, 1);
+  assert.equal(autoCached.serpapiScanned, true);
+  assert.equal(autoCached.offers[0].storeName, 'Best Buy');
+});
+
+
 
