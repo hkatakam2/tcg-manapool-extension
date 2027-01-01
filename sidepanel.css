@@ -1125,3 +1125,116 @@ html, body {
   color: var(--danger);
 }
 
+/* Compact 2-Row Buy Elsewhere Section (bottom of ledger) */
+.buy-status {
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.buy-best-pill {
+  font-size: 9px;
+}
+
+.buy-list {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+
+.buy-loading {
+  padding: 5px 8px;
+}
+
+.buy-skeleton {
+  height: 12px;
+  width: 78%;
+}
+
+.buy-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3.5px 8px;
+  border-bottom: 1px solid var(--border);
+  font-size: 10.5px;
+  line-height: 1.3;
+}
+
+.buy-row:last-child {
+  border-bottom: none;
+}
+
+.buy-store-cell {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+}
+
+.buy-store-name {
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.buy-cad-tag {
+  font-size: 8.5px;
+  font-weight: 700;
+  color: var(--warning);
+  background: var(--warning-bg);
+  border: 1px solid var(--warning-border);
+  border-radius: 3px;
+  padding: 0 3px;
+  line-height: 1.3;
+  flex-shrink: 0;
+}
+
+.buy-metrics {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  font-size: 10px;
+}
+
+.buy-ship {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.buy-price {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.buy-save {
+  color: var(--success);
+  font-weight: 700;
+}
+
+.buy-link {
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  font-size: 10px;
+  font-weight: 600;
+  color: var(--accent);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.buy-link:hover {
+  text-decoration: underline;
+}
+
+.buy-empty-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 8px;
+  font-size: 10px;
+  color: var(--text-muted);
+}
+

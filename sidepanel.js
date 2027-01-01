@@ -30,6 +30,10 @@ const state = {
   historyByWindow: {},
   historyLoading: {},
   selectedHistoryWindow: '1M',
+  sourcingSeq: 0,
+  sourcing: null,
+  sourcingLoading: false,
+  sourcingError: null,
   currentSparklineModel: null,
 };
 
@@ -138,15 +142,75 @@ async function loadHistory(windowKey = '1M', forceRefresh = false) {
   }
 }
 
+function getReferenceLow(c) {
+  if (!c) return null;
+  const candidates = [];
+  const tcgListingLow = c.tcgplayerDepth?.listings?.verifiedFloor;
+  const tcgSummaryLow = c.tcgplayer?.lowestPriceWithShipping;
+  const mpListingLow = c.manapoolDepth?.lowestTotal;
+  const mpSummaryLow = c.manapool?.lowPrice != null
+    ? calcManaPoolSealedTotal(c.manapool.lowPrice, 'US')
+    : null;
+
+  for (const val of [tcgListingLow, tcgSummaryLow, mpListingLow, mpSummaryLow]) {
+    if (typeof val === 'number' && Number.isFinite(val) && val > 0) {
+      candidates.push(val);
+    }
+  }
+  return candidates.length > 0 ? Math.min(...candidates) : null;
+}
+
+async function loadSourcing(forceRefresh = false) {
+  const c = state.comparison;
+  if (!c || c.status === 'unsupported_page' || c.status === 'not_sealed') return;
+  const productName = c.productName || c.slug || '';
+  if (!productName) return;
+
+  if (!forceRefresh && state.sourcing && state.sourcing.productName === productName) {
+    return;
+  }
+
+  const seq = ++state.sourcingSeq;
+  state.sourcingLoading = true;
+  state.sourcingError = null;
+  updateBuyElsewhereUi();
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: 'GET_SOURCING',
+      productName,
+      referenceLow: getReferenceLow(c),
+      forceRefresh,
+    });
+    if (seq !== state.sourcingSeq) return;
+    if (!response?.ok) {
+      throw new Error(response?.error || 'Failed to load sourcing offers');
+    }
+    state.sourcing = response.result;
+  } catch (err) {
+    if (seq !== state.sourcingSeq) return;
+    state.sourcingError = err?.message || 'Unexpected error';
+  } finally {
+    if (seq === state.sourcingSeq) {
+      state.sourcingLoading = false;
+      updateBuyElsewhereUi();
+    }
+  }
+}
+
 async function loadForUrl(url, forceRefresh = false) {
   const seq = ++state.requestSeq;
   state.historySeq += 1;
+  state.sourcingSeq += 1;
   state.currentUrl = url || '';
   state.loading = true;
   state.error = null;
   state.historyByWindow = {};
   state.historyLoading = {};
   state.selectedHistoryWindow = '1M';
+  state.sourcing = null;
+  state.sourcingLoading = false;
+  state.sourcingError = null;
   state.currentSparklineModel = null;
   if (forceRefresh) refreshBtn.classList.add('spinning');
   render();
@@ -185,6 +249,7 @@ async function loadForUrl(url, forceRefresh = false) {
     loadedComparison.status !== 'not_sealed'
   ) {
     loadHistory('1M', forceRefresh);
+    loadSourcing(forceRefresh);
   }
 }
 
@@ -1020,6 +1085,102 @@ function updateHistoryUi() {
   }
 }
 
+function renderBuyElsewhereBadge() {
+  if (state.sourcingLoading && !state.sourcing) {
+    return '<span class="buy-status mono">Checking…</span>';
+  }
+  const offers = Array.isArray(state.sourcing?.offers) ? state.sourcing.offers : [];
+  if (offers.length > 0 && typeof offers[0].deltaVsMarket === 'number') {
+    const bestSave = Math.abs(offers[0].deltaVsMarket);
+    return `<span class="pill pill-success mono buy-best-pill">Best -${fmtMoney(bestSave)}</span>`;
+  }
+  if (state.sourcingError) {
+    return '<span class="pill pill-muted">Unavailable</span>';
+  }
+  return '<span class="pill pill-muted">No deals</span>';
+}
+
+function renderBuyElsewhereBodyInner() {
+  if (state.sourcingLoading && !state.sourcing) {
+    return `
+      <div class="buy-loading">
+        <div class="skeleton buy-skeleton"></div>
+      </div>
+    `;
+  }
+
+  if (state.sourcingError) {
+    return '<div class="buy-empty-row"><span>Could not check trusted stores</span><span class="mono">—</span></div>';
+  }
+
+  const offers = Array.isArray(state.sourcing?.offers) ? state.sourcing.offers : [];
+  const checkedCount = state.sourcing?.checkedCount ?? 0;
+
+  if (offers.length === 0) {
+    const label = checkedCount > 0
+      ? `None cheaper across ${checkedCount} trusted stores`
+      : 'None cheaper across trusted stores';
+    return `<div class="buy-empty-row"><span>${escapeHtml(label)}</span><span class="mono">—</span></div>`;
+  }
+
+  return offers
+    .slice(0, 2)
+    .map((offer) => {
+      const shipLabel =
+        typeof offer.shippingPrice === 'number' && offer.shippingPrice > 0
+          ? `+$${Math.round(offer.shippingPrice)}`
+          : 'Free';
+      const saveText =
+        typeof offer.deltaVsMarket === 'number'
+          ? `-${fmtMoney(Math.abs(offer.deltaVsMarket))}`
+          : '';
+      const cadTag = offer.currencyNote
+        ? `<span class="buy-cad-tag" title="${escapeHtml(offer.originalPrice ? `CA$${offer.originalPrice.toFixed(2)} est. USD` : 'CAD→USD est.')}">CAD</span>`
+        : '';
+      const tooltip = `${offer.title} · ${offer.storeName} · ${fmtMoney(offer.itemPrice)} + ${offer.shippingPrice > 0 ? fmtMoney(offer.shippingPrice) : '$0.00'} ship = ${fmtMoney(offer.landedPrice)}`;
+      return `
+        <div class="buy-row" title="${escapeHtml(tooltip)}">
+          <div class="buy-store-cell">
+            <span class="buy-store-name">${escapeHtml(offer.storeName)}</span>
+            ${cadTag}
+          </div>
+          <div class="buy-metrics mono">
+            <span class="buy-ship">${escapeHtml(shipLabel)}</span>
+            <strong class="buy-price">${fmtMoney(offer.landedPrice)}</strong>
+            <span class="buy-save">${escapeHtml(saveText)}</span>
+            <a class="buy-link" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer">Buy ↗</a>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+}
+
+function renderBuyElsewhereCard() {
+  return `
+    <section id="buy-elsewhere-card" class="ledger-section buy-elsewhere-section">
+      <div class="ledger-sec-hdr">
+        <span class="section-title">Buy Elsewhere</span>
+        <span id="buy-elsewhere-badge">${renderBuyElsewhereBadge()}</span>
+      </div>
+      <div id="buy-elsewhere-body" class="buy-list">
+        ${renderBuyElsewhereBodyInner()}
+      </div>
+    </section>
+  `;
+}
+
+function updateBuyElsewhereUi() {
+  const badgeEl = document.getElementById('buy-elsewhere-badge');
+  if (badgeEl) {
+    badgeEl.innerHTML = renderBuyElsewhereBadge();
+  }
+  const bodyEl = document.getElementById('buy-elsewhere-body');
+  if (bodyEl) {
+    bodyEl.innerHTML = renderBuyElsewhereBodyInner();
+  }
+}
+
 function renderComparison(c) {
   const tcg = c.tcgplayer;
   const mp = c.manapool;
@@ -1079,6 +1240,7 @@ function renderComparison(c) {
       ${renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth)}
       ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales)}
       ${renderHistoryCard()}
+      ${renderBuyElsewhereCard()}
     </div>
   `;
 }
