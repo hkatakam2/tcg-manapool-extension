@@ -384,6 +384,26 @@ test('normalizeEbayItem filters auctions, non-US, untrusted sellers, and compute
     ),
     null
   );
+
+  // Non-HTTP / javascript: URLs rejected
+  for (const badUrl of ['javascript:alert(1)', 'data:text/html,hi', 'ftp://ebay.com/itm/1', '/itm/1']) {
+    assert.equal(
+      normalizeEbayItem(
+        {
+          title: 'MTG Foundations Play Booster Box',
+          buyingOptions: ['FIXED_PRICE'],
+          itemLocation: { country: 'US' },
+          price: { value: '100.00', currency: 'USD' },
+          shippingOptions: [{ shippingCostType: 'FREE' }],
+          seller: { username: 'Amazing Plush', feedbackPercentage: '100', feedbackScore: 5000 },
+          topRatedBuyingExperience: true,
+          itemWebUrl: badUrl,
+        },
+        target
+      ),
+      null
+    );
+  }
 });
 
 test('mergeSerpApiSettings and parseSerpDeliveryCost handle defaults and delivery text', () => {

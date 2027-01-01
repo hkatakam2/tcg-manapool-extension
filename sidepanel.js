@@ -12,6 +12,7 @@ import {
   formatShortChartDate,
   resolveHistoryHover,
 } from './lib/history.js';
+import { escapeHtml, safeHttpUrl } from './lib/format.js';
 
 const HISTORY_WINDOW_KEYS = ['1M', '3M', '6M', '1Y'];
 
@@ -61,14 +62,6 @@ function formatShippingSubText(basePrice, shippingPrice, { country = 'US', fallb
     return `Incl. ${fmtMoney(shippingPrice)} ${countryPrefix}ship`;
   }
   return fallback;
-}
-
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;');
 }
 
 function timeAgo(timestamp) {
@@ -744,7 +737,7 @@ function getDisplayedMarketLows(tcg, mp, mpDepth, tcgDepth) {
 
 function renderMyInventoryColumn(inv, marketLow, extraClass) {
   const cls = `inv-col${extraClass ? ` ${extraClass}` : ''}`;
-  const manageUrl = inv?.manageUrl || null;
+  const manageUrl = safeHttpUrl(inv?.manageUrl);
 
   if (!inv) {
     return `<div class="${cls}"><div class="inv-state-row"><span class="inv-state-text">—</span></div></div>`;
@@ -1196,6 +1189,7 @@ function renderBuyElsewhereBodyInner() {
             : offer.trustTier === 'verified_1p'
               ? '<span class="buy-trust-check" title="Verified 1st-party merchant">✓</span>'
               : '';
+      const safeOfferUrl = safeHttpUrl(offer.url);
       const tooltip = `${offer.title} · ${offer.storeName} · ${fmtMoney(offer.itemPrice)} + ${offer.shippingPrice > 0 ? fmtMoney(offer.shippingPrice) : '$0.00'} ship = ${fmtMoney(offer.landedPrice)}`;
       return `
         <div class="buy-row" title="${escapeHtml(tooltip)}">
@@ -1208,7 +1202,7 @@ function renderBuyElsewhereBodyInner() {
             <span class="buy-ship">${escapeHtml(shipLabel)}</span>
             <strong class="buy-price">${fmtMoney(offer.landedPrice)}</strong>
             <span class="buy-save">${escapeHtml(saveText)}</span>
-            <a class="buy-link" href="${escapeHtml(offer.url)}" target="_blank" rel="noopener noreferrer">Buy ↗</a>
+            ${safeOfferUrl ? `<a class="buy-link" href="${escapeHtml(safeOfferUrl)}" target="_blank" rel="noopener noreferrer">Buy ↗</a>` : ''}
           </div>
         </div>
       `;
@@ -1252,9 +1246,11 @@ function renderComparison(c) {
   const tcg = c.tcgplayer;
   const mp = c.manapool;
   const isFromTcg = c.sourceSite === 'tcgplayer';
-  const counterpartUrl = isFromTcg
-    ? mp?.url || c.fallbackUrls?.manapool
-    : tcg?.url || c.fallbackUrls?.tcgplayer;
+  const counterpartUrl = safeHttpUrl(
+    isFromTcg
+      ? mp?.url || c.fallbackUrls?.manapool
+      : tcg?.url || c.fallbackUrls?.tcgplayer
+  );
   const counterpartLabel = isFromTcg
     ? mp?.url
       ? 'Open on Mana Pool ↗'
