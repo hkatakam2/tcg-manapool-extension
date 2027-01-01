@@ -64,7 +64,7 @@ function writePanelCache(canonicalUrl, entry) {
 
 function syncCurrentToPanelCache() {
   const canonicalUrl = getCanonicalUrl(state.currentUrl);
-  if (!canonicalUrl || !state.comparison) return;
+  if (!canonicalUrl || !state.comparison || state.comparison.depthPending) return;
   writePanelCache(canonicalUrl, {
     comparison: state.comparison,
     historyByWindow: { ...state.historyByWindow },
@@ -87,6 +87,7 @@ const state = {
   historySeq: 0,
   historyByWindow: {},
   historyLoading: {},
+  historyInflight: {},
   selectedHistoryWindow: '1M',
   sourcingSeq: 0,
   sourcing: null,
@@ -94,8 +95,12 @@ const state = {
   sourcingError: null,
   serpapiScanning: false,
   currentSparklineModel: null,
+  historyStartedForSeq: -1,
+  sourcingStartedForSeq: -1,
+  renderedForSeq: -1,
 };
 
+let sidepanelPort = null;
 let hoverDomRefs = null;
 let lastHoverKey = null;
 let hoverRafId = null;
@@ -176,6 +181,45 @@ async function getActiveTabUrl() {
   return tabs?.[0]?.url || '';
 }
 
+function prefetchHistoryWindow(windowKey, { tcgplayerId, sealedMtgjsonId, seq = state.historySeq, forceRefresh = false } = {}) {
+  if (!HISTORY_WINDOW_KEYS.includes(windowKey)) return null;
+  if (!tcgplayerId && !sealedMtgjsonId) return null;
+  if (seq !== state.historySeq) return null;
+  if (!forceRefresh && state.historyByWindow[windowKey]) return null;
+
+  const inflightKey = `${seq}:${windowKey}`;
+  if (!forceRefresh && state.historyInflight[inflightKey]) {
+    return state.historyInflight[inflightKey];
+  }
+
+  const promise = chrome.runtime
+    .sendMessage({
+      type: 'GET_HISTORY',
+      tcgplayerId,
+      sealedMtgjsonId,
+      windowKey,
+      forceRefresh,
+    })
+    .then((response) => {
+      if (seq !== state.historySeq || !response?.ok) return null;
+      state.historyByWindow[windowKey] = response.result;
+      syncCurrentToPanelCache();
+      if (state.selectedHistoryWindow === windowKey) {
+        updateHistoryUi();
+      }
+      return response.result;
+    })
+    .catch(() => null)
+    .finally(() => {
+      if (state.historyInflight[inflightKey] === promise) {
+        delete state.historyInflight[inflightKey];
+      }
+    });
+
+  state.historyInflight[inflightKey] = promise;
+  return promise;
+}
+
 async function loadHistory(windowKey = '1M', forceRefresh = false) {
   const c = state.comparison;
   if (!c || c.status === 'unsupported_page' || c.status === 'not_sealed') return;
@@ -189,23 +233,43 @@ async function loadHistory(windowKey = '1M', forceRefresh = false) {
   }
 
   const seq = state.historySeq;
+  const inflightKey = `${seq}:${windowKey}`;
   state.historyLoading[windowKey] = true;
   updateHistoryUi();
 
   try {
-    const response = await chrome.runtime.sendMessage({
-      type: 'GET_HISTORY',
-      tcgplayerId,
-      sealedMtgjsonId,
-      windowKey,
-      forceRefresh,
-    });
+    let result = null;
+    if (!forceRefresh && state.historyInflight[inflightKey]) {
+      result = await state.historyInflight[inflightKey];
+    } else {
+      const promise = chrome.runtime
+        .sendMessage({
+          type: 'GET_HISTORY',
+          tcgplayerId,
+          sealedMtgjsonId,
+          windowKey,
+          forceRefresh,
+        })
+        .then((response) => {
+          if (seq !== state.historySeq || !response?.ok) return null;
+          state.historyByWindow[windowKey] = response.result;
+          syncCurrentToPanelCache();
+          return response.result;
+        })
+        .catch(() => null)
+        .finally(() => {
+          if (state.historyInflight[inflightKey] === promise) {
+            delete state.historyInflight[inflightKey];
+          }
+        });
+      state.historyInflight[inflightKey] = promise;
+      result = await promise;
+    }
 
     if (seq !== state.historySeq) return;
-    if (!response?.ok) return;
-
-    state.historyByWindow[windowKey] = response.result;
-    syncCurrentToPanelCache();
+    if (result && windowKey === '1M' && !state.historyByWindow['1Y']) {
+      prefetchHistoryWindow('1Y', { tcgplayerId, sealedMtgjsonId, seq });
+    }
   } catch {
     if (seq !== state.historySeq) return;
   } finally {
@@ -346,11 +410,222 @@ async function triggerSerpApiScan() {
   }
 }
 
+function renderPendingPlaceholder(title, heightClass = '') {
+  return `
+    <section class="ledger-section pending-section ${heightClass}">
+      <div class="ledger-sec-hdr">
+        <span class="section-title">${escapeHtml(title)}</span>
+        <span class="pill pill-muted">Loading…</span>
+      </div>
+      <div class="pending-slot-body"></div>
+    </section>
+  `;
+}
+
+function buildProductBarInner(c) {
+  const tcg = c.tcgplayer;
+  const mp = c.manapool;
+  const isFromTcg = c.sourceSite === 'tcgplayer';
+  const counterpartUrl = safeHttpUrl(
+    isFromTcg
+      ? mp?.url || c.fallbackUrls?.manapool
+      : tcg?.url || c.fallbackUrls?.tcgplayer
+  );
+  const counterpartLabel = isFromTcg
+    ? mp?.url
+      ? 'Open on Mana Pool ↗'
+      : 'Search on Mana Pool ↗'
+    : tcg?.url
+      ? 'Open on TCGplayer ↗'
+      : 'Search on TCGplayer ↗';
+  const counterpartShortLabel = isFromTcg
+    ? mp?.url
+      ? 'MP ↗'
+      : 'Search MP ↗'
+    : tcg?.url
+      ? 'TCG ↗'
+      : 'Search TCG ↗';
+  const productTitle = c.productName || c.slug || 'Sealed Product';
+  return `
+    <section class="ledger-product-bar">
+      <div class="product-bar-main">
+        ${c.setCode ? `<span class="pill pill-muted mono product-set">${escapeHtml(c.setCode)}</span>` : ''}
+        <h1 class="product-title" title="${escapeHtml(productTitle)}">${escapeHtml(productTitle)}</h1>
+      </div>
+      ${
+        counterpartUrl
+          ? `<a class="btn-compact" href="${escapeHtml(counterpartUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(counterpartLabel)}">${counterpartShortLabel}</a>`
+          : ''
+      }
+    </section>
+  `;
+}
+
+function buildNoticesInner(c) {
+  const notices = [];
+  if (c.status === 'mp_missing') {
+    notices.push('Not currently listed in-stock in Mana Pool’s sealed export.');
+  } else if (c.status === 'mp_not_in_export') {
+    notices.push('Not found in Mana Pool’s in-stock sealed export (may be out of stock or newly added).');
+  } else if (c.status === 'tcg_missing') {
+    notices.push(
+      c.tcgError
+        ? `TCGplayer lookup failed: ${escapeHtml(c.tcgError)}`
+        : 'No linked TCGplayer product ID in Mana Pool’s sealed export.'
+    );
+  } else if (c.tcgError) {
+    notices.push(`TCGplayer summary unavailable: ${escapeHtml(c.tcgError)}`);
+  }
+  return notices.map((n) => `<div class="notice-box ledger-notice">${n}</div>`).join('');
+}
+
+function patchComparisonSlots(c) {
+  updateSitePill();
+  updateFooter();
+  const productBarSlot = document.getElementById('product-bar-slot');
+  const noticesSlot = document.getElementById('notices-slot');
+  const pricesSlot = document.getElementById('prices-slot');
+  const depthSlot = document.getElementById('depth-slot');
+  const salesSlot = document.getElementById('recent-sales-slot');
+  const invSlot = document.getElementById('my-inventory-slot');
+
+  if (!productBarSlot || !pricesSlot || !depthSlot || !salesSlot) {
+    render();
+    return;
+  }
+
+  productBarSlot.innerHTML = buildProductBarInner(c);
+  if (noticesSlot) noticesSlot.innerHTML = buildNoticesInner(c);
+  pricesSlot.innerHTML = renderPricesCard(c.tcgplayer, c.manapool, c.manapoolDepth, c.tcgplayerDepth);
+  if (invSlot) invSlot.innerHTML = renderMyInventoryCard(c);
+  depthSlot.innerHTML = c.depthPending
+    ? renderPendingPlaceholder('Market Depth', 'pending-depth')
+    : renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth);
+  salesSlot.innerHTML = c.depthPending
+    ? renderPendingPlaceholder('Recent Sales', 'pending-sales')
+    : renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales);
+}
+
+function maybeStartPhase2(seq, forceRefresh = false) {
+  const c = state.comparison;
+  if (!c || seq !== state.requestSeq) return;
+  if (c.status === 'unsupported_page' || c.status === 'not_sealed') return;
+
+  const tcgId = c.tcgplayer?.productId ?? c.manapool?.tcgplayerId ?? null;
+  const sealedId = c.manapoolSealedId ?? c.manapoolDepth?.sealedMtgjsonId ?? null;
+  if (state.historyStartedForSeq !== seq && (tcgId || sealedId) && (!c.depthPending || sealedId)) {
+    state.historyStartedForSeq = seq;
+    loadHistory('1M', forceRefresh);
+  }
+  const productName = c.productName || c.slug || '';
+  if (state.sourcingStartedForSeq !== seq && productName) {
+    state.sourcingStartedForSeq = seq;
+    loadSourcing(forceRefresh);
+  }
+}
+
+function handleComparisonStage(message) {
+  if (!message || message.type !== 'COMPARISON_STAGE') return;
+  const seq = message.requestId;
+  if (seq !== state.requestSeq) return;
+
+  if (message.stage === 'error') {
+    clearSkeletonTimer();
+    state.pendingLoad = false;
+    state.loading = false;
+    state.error = message.error || 'Failed to load comparison data';
+    refreshBtn.classList.remove('spinning');
+    render();
+    return;
+  }
+
+  if (message.stage === 3) {
+    if (!state.comparison) return;
+    if (!state.comparison.sellerInventory) {
+      state.comparison.sellerInventory = { tcgplayer: null, manapool: null };
+    }
+    state.comparison.sellerInventory.tcgplayer = message.tcgInventory ?? null;
+    state.comparison.tcgInventoryPending = false;
+    syncCurrentToPanelCache();
+    updateMyInventoryUi();
+    return;
+  }
+
+  const next = message.result;
+  if (!next) return;
+
+  // Preserve any Stage 3 inventory that may have arrived early
+  if (
+    state.comparison?.sellerInventory?.tcgplayer &&
+    !next.sellerInventory?.tcgplayer
+  ) {
+    next.sellerInventory = {
+      ...(next.sellerInventory || {}),
+      tcgplayer: state.comparison.sellerInventory.tcgplayer,
+    };
+    next.tcgInventoryPending = false;
+  }
+
+  const prevStatus = state.comparison?.status;
+  state.comparison = next;
+  clearSkeletonTimer();
+  state.pendingLoad = false;
+  state.loading = false;
+  state.error = null;
+
+  if (message.stage === 2 || message.stage === 'complete') {
+    refreshBtn.classList.remove('spinning');
+    syncCurrentToPanelCache();
+  }
+
+  const isSpecial = next.status === 'unsupported_page' || next.status === 'not_sealed';
+  const wasSpecial = prevStatus === 'unsupported_page' || prevStatus === 'not_sealed';
+  if (state.renderedForSeq !== seq || isSpecial || wasSpecial) {
+    state.renderedForSeq = seq;
+    render();
+  } else {
+    patchComparisonSlots(next);
+  }
+
+  maybeStartPhase2(seq, Boolean(state.currentForceRefresh));
+}
+
+function ensureSidepanelPort() {
+  if (sidepanelPort) return sidepanelPort;
+  if (typeof chrome === 'undefined' || typeof chrome?.runtime?.connect !== 'function') {
+    return null;
+  }
+  try {
+    const port = chrome.runtime.connect({ name: 'sidepanel' });
+    if (!port || typeof port.postMessage !== 'function' || !port.onMessage?.addListener) {
+      return null;
+    }
+    port.onMessage.addListener((msg) => {
+      if (msg?.type === 'COMPARISON_STAGE') {
+        handleComparisonStage(msg);
+      }
+    });
+    port.onDisconnect?.addListener(() => {
+      if (sidepanelPort === port) {
+        sidepanelPort = null;
+      }
+    });
+    sidepanelPort = port;
+    return port;
+  } catch {
+    return null;
+  }
+}
+
 async function loadForUrl(url, forceRefresh = false) {
   const seq = ++state.requestSeq;
   state.inventorySeq += 1;
   state.historySeq += 1;
   state.sourcingSeq += 1;
+  state.historyStartedForSeq = -1;
+  state.sourcingStartedForSeq = -1;
+  state.renderedForSeq = -1;
+  state.currentForceRefresh = forceRefresh;
   clearSkeletonTimer();
   invalidateHoverCache();
   state.currentUrl = url || '';
@@ -369,12 +644,14 @@ async function loadForUrl(url, forceRefresh = false) {
       state.comparison = cached.comparison;
       state.historyByWindow = { ...cached.historyByWindow };
       state.historyLoading = {};
+      state.historyInflight = {};
       state.selectedHistoryWindow = cached.selectedHistoryWindow || '1M';
       state.sourcing = cached.sourcing || null;
       state.sourcingLoading = false;
       state.sourcingError = null;
       state.serpapiScanning = false;
       state.currentSparklineModel = null;
+      state.renderedForSeq = seq;
       refreshBtn.classList.remove('spinning');
       render();
 
@@ -388,9 +665,11 @@ async function loadForUrl(url, forceRefresh = false) {
           loadTcgSellerInventory(tcgId, false);
         }
         if (!state.historyByWindow['1M']) {
+          state.historyStartedForSeq = seq;
           loadHistory('1M', false);
         }
         if (!state.sourcing) {
+          state.sourcingStartedForSeq = seq;
           loadSourcing(false);
         }
       }
@@ -403,6 +682,7 @@ async function loadForUrl(url, forceRefresh = false) {
   state.error = null;
   state.historyByWindow = {};
   state.historyLoading = {};
+  state.historyInflight = {};
   state.selectedHistoryWindow = '1M';
   state.sourcing = null;
   state.sourcingLoading = false;
@@ -419,6 +699,24 @@ async function loadForUrl(url, forceRefresh = false) {
     }
   }, SKELETON_DELAY_MS);
   state.skeletonTimer.unref?.();
+
+  // Prefer progressive streaming over chrome.runtime.Port when available
+  const port = ensureSidepanelPort();
+  if (port) {
+    try {
+      port.postMessage({
+        type: 'STREAM_COMPARISON',
+        requestId: seq,
+        url: state.currentUrl,
+        forceRefresh,
+        prefetchPhase2: true,
+      });
+      return;
+    } catch {
+      sidepanelPort = null;
+      // Fall through to GET_COMPARISON request/response
+    }
+  }
 
   let loadedComparison = null;
   try {
@@ -446,6 +744,7 @@ async function loadForUrl(url, forceRefresh = false) {
       clearSkeletonTimer();
       state.pendingLoad = false;
       state.loading = false;
+      state.renderedForSeq = seq;
       refreshBtn.classList.remove('spinning');
       render();
     }
@@ -461,6 +760,8 @@ async function loadForUrl(url, forceRefresh = false) {
     if (loadedComparison.tcgInventoryPending && tcgId) {
       loadTcgSellerInventory(tcgId, forceRefresh);
     }
+    state.historyStartedForSeq = seq;
+    state.sourcingStartedForSeq = seq;
     loadHistory('1M', forceRefresh);
     loadSourcing(forceRefresh);
   }
@@ -1302,6 +1603,20 @@ function wireHistoryEvents() {
         loadHistory(winKey, false);
       }
     });
+    const handlePillHover = (event) => {
+      const btn = event.target?.closest?.('.history-pill');
+      if (!btn) return;
+      const winKey = btn.dataset?.window;
+      if (!HISTORY_WINDOW_KEYS.includes(winKey) || winKey === '1M') return;
+      if (state.historyByWindow[winKey]) return;
+      const c = state.comparison;
+      if (!c || c.status === 'unsupported_page' || c.status === 'not_sealed') return;
+      const tcgplayerId = c.tcgplayer?.productId ?? c.manapool?.tcgplayerId ?? null;
+      const sealedMtgjsonId = c.manapoolSealedId ?? c.manapoolDepth?.sealedMtgjsonId ?? null;
+      prefetchHistoryWindow(winKey, { tcgplayerId, sealedMtgjsonId, seq: state.historySeq });
+    };
+    cardEl.addEventListener('pointerenter', handlePillHover);
+    cardEl.addEventListener('mouseover', handlePillHover);
     cardEl.addEventListener('pointermove', (event) => {
       const svg = event.target.closest('#history-sparkline-svg');
       if (!svg) return;
@@ -1473,65 +1788,21 @@ function updateBuyElsewhereUi() {
 }
 
 function renderComparison(c) {
-  const tcg = c.tcgplayer;
-  const mp = c.manapool;
-  const isFromTcg = c.sourceSite === 'tcgplayer';
-  const counterpartUrl = safeHttpUrl(
-    isFromTcg
-      ? mp?.url || c.fallbackUrls?.manapool
-      : tcg?.url || c.fallbackUrls?.tcgplayer
-  );
-  const counterpartLabel = isFromTcg
-    ? mp?.url
-      ? 'Open on Mana Pool ↗'
-      : 'Search on Mana Pool ↗'
-    : tcg?.url
-      ? 'Open on TCGplayer ↗'
-      : 'Search on TCGplayer ↗';
-  const counterpartShortLabel = isFromTcg
-    ? mp?.url
-      ? 'MP ↗'
-      : 'Search MP ↗'
-    : tcg?.url
-      ? 'TCG ↗'
-      : 'Search TCG ↗';
-  const productTitle = c.productName || c.slug || 'Sealed Product';
-
-  const notices = [];
-  if (c.status === 'mp_missing') {
-    notices.push('Not currently listed in-stock in Mana Pool’s sealed export.');
-  } else if (c.status === 'mp_not_in_export') {
-    notices.push('Not found in Mana Pool’s in-stock sealed export (may be out of stock or newly added).');
-  } else if (c.status === 'tcg_missing') {
-    notices.push(
-      c.tcgError
-        ? `TCGplayer lookup failed: ${escapeHtml(c.tcgError)}`
-        : 'No linked TCGplayer product ID in Mana Pool’s sealed export.'
-    );
-  } else if (c.tcgError) {
-    notices.push(`TCGplayer summary unavailable: ${escapeHtml(c.tcgError)}`);
-  }
+  const depthHtml = c.depthPending
+    ? renderPendingPlaceholder('Market Depth', 'pending-depth')
+    : renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth);
+  const salesHtml = c.depthPending
+    ? renderPendingPlaceholder('Recent Sales', 'pending-sales')
+    : renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales);
 
   return `
     <div class="ledger">
-      <section class="ledger-product-bar">
-        <div class="product-bar-main">
-          ${c.setCode ? `<span class="pill pill-muted mono product-set">${escapeHtml(c.setCode)}</span>` : ''}
-          <h1 class="product-title" title="${escapeHtml(productTitle)}">${escapeHtml(productTitle)}</h1>
-        </div>
-        ${
-          counterpartUrl
-            ? `<a class="btn-compact" href="${escapeHtml(counterpartUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(counterpartLabel)}">${counterpartShortLabel}</a>`
-            : ''
-        }
-      </section>
-
-      ${notices.map((n) => `<div class="notice-box ledger-notice">${n}</div>`).join('')}
-
-      ${renderPricesCard(tcg, mp, c.manapoolDepth, c.tcgplayerDepth)}
+      <div id="product-bar-slot">${buildProductBarInner(c)}</div>
+      <div id="notices-slot">${buildNoticesInner(c)}</div>
+      <div id="prices-slot">${renderPricesCard(c.tcgplayer, c.manapool, c.manapoolDepth, c.tcgplayerDepth)}</div>
       <div id="my-inventory-slot">${renderMyInventoryCard(c)}</div>
-      ${renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth)}
-      ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales)}
+      <div id="depth-slot">${depthHtml}</div>
+      <div id="recent-sales-slot">${salesHtml}</div>
       ${renderHistoryCard()}
       ${renderBuyElsewhereCard()}
     </div>
@@ -1610,11 +1881,7 @@ chrome.runtime.onMessage.addListener((message) => {
 
 // Boot
 (async function init() {
-  try {
-    chrome.runtime?.connect?.({ name: 'sidepanel' });
-  } catch {
-    // Ignore environments without runtime.connect
-  }
+  ensureSidepanelPort();
   try {
     state.windowId = (await chrome.windows?.getCurrent?.())?.id ?? null;
   } catch {

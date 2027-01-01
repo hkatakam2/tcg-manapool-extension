@@ -1297,3 +1297,17 @@ html, body {
   color: var(--text-muted);
 }
 
+.pending-section .pending-slot-body {
+  background: var(--surface-subtle, rgba(255, 255, 255, 0.03));
+  border-radius: 6px;
+}
+
+.pending-depth .pending-slot-body {
+  min-height: 112px;
+}
+
+.pending-sales .pending-slot-body {
+  min-height: 92px;
+}
+
+

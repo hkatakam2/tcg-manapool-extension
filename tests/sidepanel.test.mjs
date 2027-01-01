@@ -321,3 +321,137 @@ test('sidepanel updates #my-inventory-slot asynchronously and applies SOURCING_U
   assert.match(mock.getEl('buy-elsewhere-body').innerHTML, /Slow Winner/);
 });
 
+test('sidepanel streams Stage 1 -> Stage 2 -> Stage 3 over Port and ignores stale requestId', async () => {
+  const url = 'https://www.tcgplayer.com/product/238746/afr-pack';
+  let bgPortMessageHandler = null;
+  let spPortMessageHandler = null;
+  const postedToBg = [];
+  const historyCalls = [];
+
+  const mock = createSidepanelMock({
+    initialUrl: url,
+    sendMessage: async (msg) => {
+      if (msg.type === 'GET_HISTORY') {
+        historyCalls.push(msg.windowKey);
+        await sleep(10);
+        return { ok: true, result: { ...makeSampleHistory(), window: msg.windowKey } };
+      }
+      if (msg.type === 'GET_SOURCING') {
+        return { ok: true, result: { productName: 'AFR Collector Pack', offers: [], checkedCount: 1 } };
+      }
+      return { ok: true };
+    },
+  });
+
+  // Add mock runtime.connect supporting bidirectional port streaming
+  globalThis.chrome.runtime.connect = () => ({
+    name: 'sidepanel',
+    postMessage(msg) {
+      postedToBg.push(msg);
+      bgPortMessageHandler?.(msg);
+    },
+    onMessage: { addListener(fn) { spPortMessageHandler = fn; } },
+    onDisconnect: { addListener() {} },
+  });
+  void bgPortMessageHandler;
+
+  await mountSidepanel(mock);
+  await sleep(15);
+
+  assert.equal(postedToBg.length, 1);
+  assert.equal(postedToBg[0].type, 'STREAM_COMPARISON');
+  const reqId = postedToBg[0].requestId;
+
+  // Stale requestId must be ignored
+  spPortMessageHandler({
+    type: 'COMPARISON_STAGE',
+    requestId: reqId + 99,
+    stage: 1,
+    result: { ...makeSampleComparison(url, 'STALE PRODUCT'), depthPending: true },
+  });
+  assert.equal(mock.getEl('content').innerHTML.includes('STALE PRODUCT'), false);
+
+  // Stage 1: paints product bar + pending placeholders, clears skeleton
+  spPortMessageHandler({
+    type: 'COMPARISON_STAGE',
+    requestId: reqId,
+    stage: 1,
+    result: { ...makeSampleComparison(url, 'AFR Collector Pack'), depthPending: true, tcgInventoryPending: true },
+  });
+  assert.equal(mock.counters.skeletons, 0);
+  assert.match(mock.getEl('content').innerHTML, /AFR Collector Pack/);
+  assert.match(mock.getEl('content').innerHTML, /pending-depth/);
+
+  // Stage 2: patches depth & sales slots in place without clobbering #history-card
+  const prevHistoryCard = mock.getEl('history-card').innerHTML;
+  spPortMessageHandler({
+    type: 'COMPARISON_STAGE',
+    requestId: reqId,
+    stage: 2,
+    result: {
+      ...makeSampleComparison(url, 'AFR Collector Pack'),
+      depthPending: false,
+      tcgInventoryPending: true,
+      manapoolDepth: {
+        totalQuantity: 5,
+        lowestTotal: 42.99,
+        bands: [{ key: 'b0', label: 'Low', minPrice: 40, maxPrice: 45, quantity: 5, listingCount: 2, cumulativeQty: 5 }],
+        listings: [],
+        sealedMtgjsonId: 'mtgjson-1',
+      },
+    },
+  });
+  await sleep(30);
+  assert.equal(mock.getEl('history-card').innerHTML, prevHistoryCard);
+  assert.match(mock.getEl('depth-slot').innerHTML, /depth-compare-table/);
+
+  // Stage 3: updates #my-inventory-slot
+  spPortMessageHandler({
+    type: 'COMPARISON_STAGE',
+    requestId: reqId,
+    stage: 3,
+    tcgInventory: { status: 'listed', quantity: 7, pendingQuantity: 0, price: 41.25, shippingPrice: 0, sellerHasLowestPrice: true },
+  });
+  assert.match(mock.getEl('my-inventory-slot').innerHTML, /41\.25/);
+
+  // After 1M finishes, 1Y is auto-prefetched in the background
+  await sleep(30);
+  assert.equal(historyCalls.includes('1M'), true);
+  assert.equal(historyCalls.includes('1Y'), true);
+});
+
+test('sidepanel pill hover prefetches 3M and deduplicates concurrent click request', async () => {
+  const url = 'https://www.tcgplayer.com/product/238746/afr-pack';
+  const historyCalls = [];
+
+  const mock = createSidepanelMock({
+    initialUrl: url,
+    sendMessage: async (msg) => {
+      if (msg.type === 'GET_COMPARISON') return { ok: true, result: makeSampleComparison(msg.url) };
+      if (msg.type === 'GET_HISTORY') {
+        historyCalls.push(msg.windowKey);
+        await sleep(35);
+        return { ok: true, result: { ...makeSampleHistory(), window: msg.windowKey } };
+      }
+      if (msg.type === 'GET_SOURCING') return { ok: true, result: { productName: 'AFR Collector Pack', offers: [], checkedCount: 1 } };
+      return { ok: true };
+    },
+  });
+
+  await mountSidepanel(mock);
+  await sleep(110); // wait for 1M + auto 1Y prefetch
+
+  const callsBeforeHover = historyCalls.filter((w) => w === '3M').length;
+  assert.equal(callsBeforeHover, 0);
+
+  const pill3m = { dataset: { window: '3M' } };
+  const target = { closest: (sel) => (sel === '.history-pill' ? pill3m : null) };
+  mock.getEl('history-card').dispatchEvent('pointerenter', { target });
+  mock.getEl('history-card').dispatchEvent('click', { target });
+  await sleep(60);
+
+  const calls3M = historyCalls.filter((w) => w === '3M').length;
+  assert.equal(calls3M, 1, 'hover + click on 3M must share a single inflight GET_HISTORY request');
+});
+
+

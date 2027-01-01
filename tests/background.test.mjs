@@ -9,6 +9,9 @@ import {
   getTcgplayerSellerInventory,
   getPriceHistory,
   getComparison,
+  streamComparison,
+  prewarmCatalogs,
+  prefetchProductCore,
   getSourcingOffers,
   getSourcingSettings,
   saveSourcingSettings,
@@ -1422,6 +1425,201 @@ test('getSourcingOffers supports soft deadline, shared liveState, onUpdate, and 
   await getSourcingOffers({ productName: 'AFR Box Three', referenceLow: 40, forceRefresh: true });
   assert.equal(badCalls, 3, 'forceRefresh should bypass store cooldown');
 });
+
+test('streamComparison emits Stage 1 -> Stage 2 -> Stage 3, handles not_sealed, and ignores disconnected ports', async () => {
+  const mockStorage = createMockChromeStorage();
+  globalThis.chrome = { storage: mockStorage.storage };
+  resetCachesForTesting();
+
+  const origFetch = globalThis.fetch;
+  let sealedFlag = true;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('manapool.com/api/v1/prices/sealed')) {
+      return makeJsonResponse({
+        meta: { as_of: '2026-12-31T00:00:00Z' },
+        data: [
+          {
+            product_id: 'mp-1',
+            tcgplayer_product_id: 238746,
+            set_code: 'AFR',
+            name: 'AFR Collector Booster Pack',
+            language_id: 'EN',
+            low_price: 3998,
+            price_market: 4200,
+            available_quantity: 5,
+            url: 'https://manapool.com/sealed/afr/collector-booster-pack',
+          },
+        ],
+      });
+    }
+    if (u.includes('/details')) {
+      return makeJsonResponse({
+        productId: 238746,
+        productName: 'AFR Collector Booster Pack',
+        setCode: 'AFR',
+        sealed: sealedFlag,
+        lowestPriceWithShipping: 42.99,
+      });
+    }
+    if (u.includes('/listings')) {
+      return makeJsonResponse({
+        results: [{ totalResults: 1, results: [{ price: 38.5, shippingPrice: 4.49, quantity: 3, verifiedSeller: true, condition: 'Unopened', printing: 'Normal', sellerName: 'S1' }] }],
+      });
+    }
+    if (u.includes('/latestsales')) {
+      return makeJsonResponse({ data: [{ purchasePrice: 42, shippingPrice: 0, quantity: 1, orderDate: '2026-12-30T00:00:00Z', condition: 'Unopened', variant: 'Normal', language: 'English' }] });
+    }
+    if (u.includes('__data.json')) {
+      return new Response(JSON.stringify({ type: 'data', nodes: [{ type: 'data', data: [{ product: 1, listings: 2 }, { id: 'uuid-1', name: 'AFR Pack' }, []] }] }), { status: 200 });
+    }
+    if (u.includes('store.tcgplayer.com/admin/product/manage/')) {
+      return new Response('<html><body>login</body></html>', { status: 200 });
+    }
+    return makeJsonResponse({});
+  };
+
+  try {
+    // TCGplayer streaming
+    const stages = [];
+    const port = { postMessage(msg) { stages.push(msg); } };
+    await streamComparison('https://www.tcgplayer.com/product/238746/afr-pack', false, {
+      port,
+      requestId: 7,
+      prefetchPhase2: false,
+    });
+    assert.equal(stages.some((m) => m.stage === 1 && m.requestId === 7 && m.result?.depthPending === true), true);
+    assert.equal(stages.some((m) => m.stage === 2 && m.requestId === 7 && m.result?.depthPending === false), true);
+    assert.equal(stages.filter((m) => m.stage === 3 && m.requestId === 7).length, 1);
+
+    // Mana Pool streaming
+    const mpStages = [];
+    await streamComparison('https://manapool.com/sealed/afr/collector-booster-pack', true, {
+      port: { postMessage(msg) { mpStages.push(msg); } },
+      requestId: 8,
+      prefetchPhase2: false,
+    });
+    assert.equal(mpStages[0].stage, 1);
+    assert.equal(mpStages[0].result.depthPending, true);
+    assert.equal(mpStages.some((m) => m.stage === 2 && m.result?.depthPending === false), true);
+
+    // Non-sealed product emits complete not_sealed
+    sealedFlag = false;
+    resetCachesForTesting();
+    const nsStages = [];
+    await streamComparison('https://www.tcgplayer.com/product/238746/single-card', true, {
+      port: { postMessage(msg) { nsStages.push(msg); } },
+      requestId: 9,
+      prefetchPhase2: false,
+    });
+    assert.equal(nsStages.some((m) => m.stage === 'complete' && m.result?.status === 'not_sealed'), true);
+
+    // Disconnected port never throws
+    sealedFlag = true;
+    await assert.doesNotReject(() =>
+      streamComparison('https://www.tcgplayer.com/product/238746/afr-pack', false, {
+        port: { postMessage() { throw new Error('Port closed'); } },
+        requestId: 10,
+        prefetchPhase2: false,
+      })
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('prewarmCatalogs warms Mana Pool and Card Kingdom and uses ETag 304 on stale wakeup', async () => {
+  const mockStorage = createMockChromeStorage();
+  globalThis.chrome = { storage: mockStorage.storage };
+  resetCachesForTesting();
+
+  const origFetch = globalThis.fetch;
+  let mp304 = 0;
+  let ck304 = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const u = String(url);
+    const inm = init?.headers?.['If-None-Match'];
+    if (u.includes('manapool.com/api/v1/prices/sealed')) {
+      if (inm === '"mp-v1"') {
+        mp304 += 1;
+        return makeJsonResponse(null, { status: 304, headers: { etag: '"mp-v1"' } });
+      }
+      return makeJsonResponse({ meta: { as_of: '2026-12-31T00:00:00Z' }, data: [{ product_id: '1', tcgplayer_product_id: 238746, url: 'https://manapool.com/sealed/afr/pack', name: 'AFR Pack' }] }, { headers: { etag: '"mp-v1"' } });
+    }
+    if (u.includes('api.cardkingdom.com/api/sealed_pricelist')) {
+      if (inm === '"ck-v1"') {
+        ck304 += 1;
+        return makeJsonResponse(null, { status: 304, headers: { etag: '"ck-v1"' } });
+      }
+      return makeJsonResponse({ meta: {}, data: [{ id: 1, name: 'AFR Pack', url: 'afr/pack', price_retail: '39.99', qty_retail: 2 }] }, { headers: { etag: '"ck-v1"' } });
+    }
+    return makeJsonResponse({});
+  };
+
+  try {
+    await prewarmCatalogs();
+    assert.ok(mockStorage.store.mpSealedCatalog?.etag === '"mp-v1"');
+    assert.ok(mockStorage.store.ckSealedCatalog?.etag === '"ck-v1"');
+
+    // Simulate TTL expiry + cold worker wakeup
+    mockStorage.store.mpSealedCatalog.fetchedAt = 0;
+    mockStorage.store.ckSealedCatalog.fetchedAt = 0;
+    resetMemoryCachesOnlyForTesting();
+
+    await prewarmCatalogs();
+    assert.equal(mp304, 1);
+    assert.equal(ck304, 1);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('prefetchProductCore warms details and depth only and never calls sourcing, SerpApi, inventory, or history', async () => {
+  const mockStorage = createMockChromeStorage();
+  globalThis.chrome = { storage: mockStorage.storage };
+  resetCachesForTesting();
+
+  const origFetch = globalThis.fetch;
+  const hitUrls = [];
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    hitUrls.push(u);
+    if (u.includes('manapool.com/api/v1/prices/sealed')) {
+      return makeJsonResponse({
+        meta: { as_of: '2026-12-31T00:00:00Z' },
+        data: [{ product_id: 'mp-1', tcgplayer_product_id: 238746, set_code: 'AFR', name: 'AFR Pack', language_id: 'EN', low_price: 3998, url: 'https://manapool.com/sealed/afr/collector-booster-pack' }],
+      });
+    }
+    if (u.includes('/details')) {
+      return makeJsonResponse({ results: [{ productId: 238746, productName: 'AFR Pack', setCode: 'AFR', sealed: true }] });
+    }
+    if (u.includes('/listings')) {
+      return makeJsonResponse({ results: [{ totalResults: 0, results: [] }] });
+    }
+    if (u.includes('/latestsales')) {
+      return makeJsonResponse({ data: [] });
+    }
+    if (u.includes('__data.json')) {
+      return new Response(JSON.stringify({ type: 'data', nodes: [{ type: 'data', data: [{ product: 1, listings: 2 }, { id: 'uuid-1', name: 'AFR Pack' }, []] }] }), { status: 200 });
+    }
+    return makeJsonResponse({});
+  };
+
+  try {
+    const res = await prefetchProductCore('https://www.tcgplayer.com/product/238746/afr-pack');
+    assert.deepEqual(res, { prefetched: true, site: 'tcgplayer' });
+    assert.equal(hitUrls.some((u) => u.includes('/details')), true);
+    assert.equal(hitUrls.some((u) => u.includes('/listings')), true);
+    assert.equal(hitUrls.some((u) => u.includes('__data.json')), true);
+    assert.equal(hitUrls.some((u) => u.includes('serpapi.com')), false, 'must never call SerpApi');
+    assert.equal(hitUrls.some((u) => u.includes('/search/suggest.json')), false, 'must never call sourcing stores');
+    assert.equal(hitUrls.some((u) => u.includes('store.tcgplayer.com/admin/product/manage/')), false, 'must never call seller inventory');
+    assert.equal(hitUrls.some((u) => u.includes('infinite-api.tcgplayer.com/price/history/')), false, 'must never call history');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
 
 
 
