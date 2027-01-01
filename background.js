@@ -57,8 +57,13 @@ const SOURCING_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const SERPAPI_CACHE_TTL_MS = 45 * 60 * 1000; // 45 minutes
 const SERPAPI_MAX_CACHE_ENTRIES = 50;
 const FETCH_TIMEOUT_MS = 10_000; // 10 seconds
-const SHOPIFY_FETCH_TIMEOUT_MS = 6_000; // 6 seconds
+const SHOPIFY_FETCH_TIMEOUT_MS = 3_500; // 3.5 seconds per store
+const CK_FETCH_TIMEOUT_MS = 6_000; // 6 seconds for full Card Kingdom catalog
 const SERPAPI_FETCH_TIMEOUT_MS = 8_000; // 8 seconds
+const SOURCING_SOFT_DEADLINE_MS = 1_200; // 1.2s soft deadline for interim Buy Elsewhere deals
+const STORE_FAILURE_THRESHOLD = 2;
+const STORE_COOLDOWN_MS = 10 * 60 * 1000; // 10 minutes
+const MP_SLUG_ID_MAX_ENTRIES = 500;
 const DEFAULT_CACHE_MAX_ENTRIES = 100;
 const SESSION_CACHE_KEY = 'hotSessionCache';
 const SESSION_MAX_ENTRIES = 25;
@@ -180,6 +185,7 @@ const mpRawHistoryCache = new TtlCache(HISTORY_CACHE_TTL_MS); // `${sealedMtgjso
 const sourcingCache = new TtlCache(SOURCING_CACHE_TTL_MS); // `${normName}|${storeSig}` -> raw sourcing result
 
 const inflightRequests = {
+  comparison: new Map(),
   tcgDetails: new Map(),
   tcgListings: new Map(),
   tcgSales: new Map(),
@@ -190,6 +196,52 @@ const inflightRequests = {
   mpHistory: new Map(),
   sourcing: new Map(),
 };
+
+const mpSlugToSealedId = new Map(); // slug -> sealedMtgjsonId
+const sourcingInflightState = new Map(); // cacheKey -> { collected, failedStores, ebayChecked }
+const storeHealth = new Map(); // storeKey -> { failures: number, cooldownUntil: number }
+const activeSidepanelPorts = new Set();
+
+function recordMpSlugSealedId(slug, sealedMtgjsonId) {
+  if (!slug || !sealedMtgjsonId) return;
+  if (mpSlugToSealedId.has(slug)) {
+    mpSlugToSealedId.delete(slug);
+  }
+  while (mpSlugToSealedId.size >= MP_SLUG_ID_MAX_ENTRIES) {
+    const oldestKey = mpSlugToSealedId.keys().next().value;
+    if (oldestKey === undefined) break;
+    mpSlugToSealedId.delete(oldestKey);
+  }
+  mpSlugToSealedId.set(slug, sealedMtgjsonId);
+}
+
+function isStoreInCooldown(storeKey, forceRefresh = false) {
+  if (forceRefresh || !storeKey) return false;
+  const entry = storeHealth.get(storeKey);
+  if (!entry) return false;
+  if (entry.cooldownUntil && Date.now() < entry.cooldownUntil) {
+    return true;
+  }
+  if (entry.cooldownUntil && Date.now() >= entry.cooldownUntil) {
+    entry.cooldownUntil = 0;
+  }
+  return false;
+}
+
+function recordStoreOutcome(storeKey, ok) {
+  if (!storeKey) return;
+  if (ok) {
+    if (storeHealth.delete(storeKey)) {
+      scheduleSessionPersist();
+    }
+    return;
+  }
+  const prev = storeHealth.get(storeKey) || { failures: 0, cooldownUntil: 0 };
+  const failures = prev.failures + 1;
+  const cooldownUntil = failures >= STORE_FAILURE_THRESHOLD ? Date.now() + STORE_COOLDOWN_MS : 0;
+  storeHealth.set(storeKey, { failures, cooldownUntil });
+  scheduleSessionPersist();
+}
 
 let tcgSignedOutUntil = 0;
 let sourcingSettingsCache = null;
@@ -233,6 +285,26 @@ async function ensureSessionHydrated() {
         tcgHistoryCache.hydrate(snap.tcgHistoryCache);
         mpRawHistoryCache.hydrate(snap.mpRawHistoryCache);
         sourcingCache.hydrate(snap.sourcingCache);
+        if (Array.isArray(snap.mpSlugToSealedId)) {
+          for (const row of snap.mpSlugToSealedId) {
+            if (Array.isArray(row) && row.length === 2 && row[0] && row[1]) {
+              recordMpSlugSealedId(String(row[0]), String(row[1]));
+            }
+          }
+        }
+        if (Array.isArray(snap.storeHealth)) {
+          const now = Date.now();
+          for (const row of snap.storeHealth) {
+            if (!Array.isArray(row) || row.length < 2) continue;
+            const [key, entry] = row;
+            if (!key || !entry || typeof entry !== 'object') continue;
+            const cooldownUntil = Number(entry.cooldownUntil) || 0;
+            const failures = Number(entry.failures) || 0;
+            if (cooldownUntil > now || failures > 0) {
+              storeHealth.set(String(key), { failures, cooldownUntil: cooldownUntil > now ? cooldownUntil : 0 });
+            }
+          }
+        }
         if (
           snap.ebayTokenState &&
           typeof snap.ebayTokenState.accessToken === 'string' &&
@@ -262,6 +334,13 @@ async function ensureSessionHydrated() {
 async function persistSessionNow() {
   if (!hasSessionStorage()) return;
   try {
+    const now = Date.now();
+    const healthEntries = [];
+    for (const [k, v] of storeHealth.entries()) {
+      if (v && (v.cooldownUntil > now || v.failures > 0)) {
+        healthEntries.push([k, v]);
+      }
+    }
     const payload = {
       tcgCache: tcgCache.serialize(SESSION_MAX_ENTRIES),
       mpDepthCache: mpDepthCache.serialize(SESSION_MAX_ENTRIES),
@@ -272,6 +351,8 @@ async function persistSessionNow() {
       tcgHistoryCache: tcgHistoryCache.serialize(SESSION_MAX_ENTRIES),
       mpRawHistoryCache: mpRawHistoryCache.serialize(SESSION_MAX_ENTRIES),
       sourcingCache: sourcingCache.serialize(SESSION_MAX_ENTRIES),
+      mpSlugToSealedId: Array.from(mpSlugToSealedId.entries()),
+      storeHealth: healthEntries,
       ebayTokenState:
         ebayTokenState.accessToken && Date.now() < ebayTokenState.expiresAt - 60_000
           ? ebayTokenState
@@ -571,6 +652,9 @@ async function fetchManaPoolDepth(slug, forceRefresh = false) {
       const { depth, sealedMtgjsonId, session } = parseManaPoolPageData(text);
       const sellerInventory = extractManaPoolSellerInventory(session, depth, sealedMtgjsonId);
       const payload = { depth, sealedMtgjsonId, sellerInventory };
+      if (sealedMtgjsonId) {
+        recordMpSlugSealedId(slug, sealedMtgjsonId);
+      }
       if (depth || sealedMtgjsonId || sellerInventory) {
         mpDepthCache.set(slug, payload);
         scheduleSessionPersist();
@@ -582,13 +666,46 @@ async function fetchManaPoolDepth(slug, forceRefresh = false) {
   });
 }
 
-async function fetchManaPoolDepthAndSales(slug, forceRefresh = false) {
+async function fetchManaPoolDepthAndSales(slug, forceRefresh = false, options = {}) {
   if (!slug) return { depth: null, recentSales: null, sellerInventory: null, sealedMtgjsonId: null };
-  const { depth, sealedMtgjsonId, sellerInventory } = await fetchManaPoolDepth(slug, forceRefresh);
-  const recentSales = sealedMtgjsonId
-    ? await fetchManaPoolRecentSales(sealedMtgjsonId, forceRefresh)
+  const prefetchHistory = Boolean(options?.prefetchHistory);
+  const knownSealedId = mpSlugToSealedId.get(slug) || null;
+  const depthPromise = fetchManaPoolDepth(slug, forceRefresh);
+  const parallelSalesPromise = knownSealedId
+    ? fetchManaPoolRecentSales(knownSealedId, forceRefresh)
     : null;
+  if (prefetchHistory && knownSealedId) {
+    fetchManaPoolHistory(knownSealedId, '1M', forceRefresh).catch(() => null);
+  }
+
+  const { depth, sealedMtgjsonId, sellerInventory } = await depthPromise;
+  let recentSales = null;
+  if (sealedMtgjsonId) {
+    if (prefetchHistory && sealedMtgjsonId !== knownSealedId) {
+      fetchManaPoolHistory(sealedMtgjsonId, '1M', forceRefresh).catch(() => null);
+    }
+    if (parallelSalesPromise && sealedMtgjsonId === knownSealedId) {
+      recentSales = await parallelSalesPromise;
+    } else {
+      recentSales = await fetchManaPoolRecentSales(sealedMtgjsonId, forceRefresh);
+    }
+  }
   return { depth, recentSales, sellerInventory, sealedMtgjsonId: sealedMtgjsonId || null };
+}
+
+function getCachedTcgplayerSellerInventory(productId, forceRefresh = false) {
+  if (!productId || forceRefresh) return null;
+  const manageUrl = buildTcgplayerManageUrl(productId);
+  if (Date.now() < tcgSignedOutUntil) {
+    return { status: 'signed_out', manageUrl };
+  }
+  const cached = tcgInventoryCache.get(productId);
+  return cached !== undefined ? cached : null;
+}
+
+async function getTcgplayerSellerInventory(productId, forceRefresh = false) {
+  await ensureSessionHydrated();
+  return fetchTcgplayerSellerInventory(productId, forceRefresh);
 }
 
 async function fetchTcgplayerSellerInventory(productId, forceRefresh = false) {
@@ -842,16 +959,36 @@ async function getPriceHistory({
   };
 }
 
-async function getComparison(url, forceRefresh = false) {
-  await ensureSessionHydrated();
-  const parsed = parseProductUrl(url);
-  if (!parsed.site) {
-    return { status: 'unsupported_page', url };
-  }
+function warmSourcingForProduct(productName, forceRefresh = false) {
+  const cleanName = typeof productName === 'string' ? productName.trim() : '';
+  if (!cleanName) return;
+  getSourcingOffers({
+    productName: cleanName,
+    referenceLow: null,
+    forceRefresh,
+    runSerpApi: false,
+  }).catch(() => {});
+}
+
+async function getComparisonInternal(parsed, forceRefresh = false, options = {}) {
+  const includeTcgInventory = Boolean(options?.includeTcgInventory);
+  const prefetchPhase2 = Boolean(options?.prefetchPhase2);
 
   if (parsed.site === 'tcgplayer') {
     let tcgError = null;
     let catalogError = null;
+    let warmedSourcingName = null;
+
+    const cachedInv = !includeTcgInventory
+      ? getCachedTcgplayerSellerInventory(parsed.tcgplayerId, forceRefresh)
+      : null;
+
+    if (prefetchPhase2) {
+      fetchTcgplayerHistory(parsed.tcgplayerId, '1M', forceRefresh).catch(() => null);
+      if (parsed.tcgplayerId && !cachedInv && !includeTcgInventory) {
+        fetchTcgplayerSellerInventory(parsed.tcgplayerId, forceRefresh).catch(() => null);
+      }
+    }
 
     // Kick off Mana Pool depth & sales immediately once catalog resolves,
     // without waiting for TCGplayer API calls to finish.
@@ -863,20 +1000,38 @@ async function getComparison(url, forceRefresh = false) {
       .then(async (catalog) => {
         const mpRaw = catalog.byTcgId.get(parsed.tcgplayerId) || null;
         const mpData = normalizeManaPoolItem(mpRaw);
+        if (prefetchPhase2 && mpData?.name && !warmedSourcingName) {
+          warmedSourcingName = mpData.name;
+          warmSourcingForProduct(mpData.name, forceRefresh);
+        }
         const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : null;
         const mpExtra = mpSlug
-          ? await fetchManaPoolDepthAndSales(mpSlug, forceRefresh)
+          ? await fetchManaPoolDepthAndSales(mpSlug, forceRefresh, { prefetchHistory: prefetchPhase2 })
           : { depth: null, recentSales: null, sellerInventory: null };
         return { catalog, mpData, mpExtra };
       });
 
-    const [tcgData, tcgDepthRes, tcgInvRes, mpBundle] = await Promise.all([
-      fetchTcgplayerDetails(parsed.tcgplayerId, forceRefresh).catch((err) => {
+    const tcgDetailsPromise = fetchTcgplayerDetails(parsed.tcgplayerId, forceRefresh)
+      .then((data) => {
+        if (prefetchPhase2 && data && data.sealed !== false && data.name && !warmedSourcingName) {
+          warmedSourcingName = data.name;
+          warmSourcingForProduct(data.name, forceRefresh);
+        }
+        return data;
+      })
+      .catch((err) => {
         tcgError = err?.message || 'Failed to fetch TCGplayer details';
         return null;
-      }),
+      });
+
+    const tcgInvPromise = includeTcgInventory
+      ? fetchTcgplayerSellerInventory(parsed.tcgplayerId, forceRefresh).catch(() => null)
+      : Promise.resolve(cachedInv);
+
+    const [tcgData, tcgDepthRes, tcgInvRes, mpBundle] = await Promise.all([
+      tcgDetailsPromise,
       fetchTcgplayerDepth(parsed.tcgplayerId, forceRefresh).catch(() => null),
-      fetchTcgplayerSellerInventory(parsed.tcgplayerId, forceRefresh).catch(() => null),
+      tcgInvPromise,
       mpBundlePromise,
     ]);
 
@@ -898,6 +1053,7 @@ async function getComparison(url, forceRefresh = false) {
         manapoolSales: null,
         tcgplayerDepth: null,
         sellerInventory: null,
+        tcgInventoryPending: false,
         fetchedAt: Date.now(),
       };
     }
@@ -922,6 +1078,7 @@ async function getComparison(url, forceRefresh = false) {
         tcgplayer: tcgInvRes,
         manapool: mpExtra.sellerInventory ?? null,
       },
+      tcgInventoryPending: Boolean(!includeTcgInventory && parsed.tcgplayerId && !tcgInvRes),
       tcgError,
       fallbackUrls: {
         manapool: mpFallbackSearchUrl,
@@ -932,11 +1089,17 @@ async function getComparison(url, forceRefresh = false) {
   }
 
   // parsed.site === 'manapool'
+  // Start __data.json (and recent sales / 1M history if slug->sealedMtgjsonId is known)
+  // immediately in parallel with the Mana Pool catalog fetch.
+  const initialMpExtraPromise = fetchManaPoolDepthAndSales(parsed.slug, forceRefresh, {
+    prefetchHistory: prefetchPhase2,
+  });
+
   const catalog = await ensureManaPoolCatalog(forceRefresh);
   const mpRaw = catalog.bySlug.get(parsed.slug) || null;
 
   if (!mpRaw) {
-    const mpExtra = await fetchManaPoolDepthAndSales(parsed.slug, forceRefresh);
+    const mpExtra = await initialMpExtraPromise;
     return {
       status: 'mp_not_in_export',
       sourceSite: 'manapool',
@@ -951,6 +1114,7 @@ async function getComparison(url, forceRefresh = false) {
         tcgplayer: null,
         manapool: mpExtra.sellerInventory ?? null,
       },
+      tcgInventoryPending: false,
       fallbackUrls: {
         tcgplayer: buildTcgSearchUrlFromSlug(parsed.slug),
       },
@@ -961,22 +1125,47 @@ async function getComparison(url, forceRefresh = false) {
 
   const mpData = normalizeManaPoolItem(mpRaw);
   const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : parsed.slug;
+  const cachedInv = !includeTcgInventory && mpData.tcgplayerId
+    ? getCachedTcgplayerSellerInventory(mpData.tcgplayerId, forceRefresh)
+    : null;
+
+  if (prefetchPhase2) {
+    if (mpData.name) {
+      warmSourcingForProduct(mpData.name, forceRefresh);
+    }
+    if (mpData.tcgplayerId) {
+      fetchTcgplayerHistory(mpData.tcgplayerId, '1M', forceRefresh).catch(() => null);
+      if (!cachedInv && !includeTcgInventory) {
+        fetchTcgplayerSellerInventory(mpData.tcgplayerId, forceRefresh).catch(() => null);
+      }
+    }
+  }
+
   let tcgData = null;
   let tcgDepth = null;
-  let tcgInv = null;
+  let tcgInv = cachedInv;
   let mpDepth = null;
   let mpSales = null;
   let mpInv = null;
   let mpSealedId = null;
   let tcgError = null;
 
+  const mpExtraPromise =
+    mpSlug === parsed.slug
+      ? initialMpExtraPromise
+      : mpSlug
+        ? fetchManaPoolDepthAndSales(mpSlug, forceRefresh, { prefetchHistory: prefetchPhase2 })
+        : Promise.resolve({ depth: null, recentSales: null, sellerInventory: null, sealedMtgjsonId: null });
+
+  const tcgInvPromise = includeTcgInventory && mpData.tcgplayerId
+    ? fetchTcgplayerSellerInventory(mpData.tcgplayerId, forceRefresh)
+    : Promise.resolve(cachedInv);
+
   const [mpExtraRes, detailsRes, depthRes, tcgInvRes] = await Promise.allSettled([
-    mpSlug
-      ? fetchManaPoolDepthAndSales(mpSlug, forceRefresh)
-      : Promise.resolve({ depth: null, recentSales: null, sellerInventory: null, sealedMtgjsonId: null }),
+    mpExtraPromise,
     mpData.tcgplayerId ? fetchTcgplayerDetails(mpData.tcgplayerId, forceRefresh) : Promise.resolve(null),
     mpData.tcgplayerId ? fetchTcgplayerDepth(mpData.tcgplayerId, forceRefresh) : Promise.resolve(null),
-    mpData.tcgplayerId ? fetchTcgplayerSellerInventory(mpData.tcgplayerId, forceRefresh) : Promise.resolve(null),
+    tcgInvPromise,
   ]);
 
   if (mpExtraRes.status === 'fulfilled') {
@@ -1016,6 +1205,7 @@ async function getComparison(url, forceRefresh = false) {
       tcgplayer: tcgInv,
       manapool: mpInv,
     },
+    tcgInventoryPending: Boolean(!includeTcgInventory && mpData.tcgplayerId && !tcgInv),
     tcgError,
     fallbackUrls: {
       tcgplayer: mpData.tcgplayerId
@@ -1025,6 +1215,20 @@ async function getComparison(url, forceRefresh = false) {
     catalogAsOf: catalog.asOf,
     fetchedAt: Date.now(),
   };
+}
+
+async function getComparison(url, forceRefresh = false, options = {}) {
+  await ensureSessionHydrated();
+  const parsed = parseProductUrl(url);
+  if (!parsed.site) {
+    return { status: 'unsupported_page', url };
+  }
+  if (!forceRefresh && !options?.includeTcgInventory && parsed.canonicalUrl) {
+    return dedupeInflight(inflightRequests.comparison, parsed.canonicalUrl, () =>
+      getComparisonInternal(parsed, false, options)
+    );
+  }
+  return getComparisonInternal(parsed, forceRefresh, options);
 }
 
 let ebayTokenState = {
@@ -1354,7 +1558,7 @@ function startCardKingdomCatalogFetch(forceRefresh = false) {
       }
       const signal =
         typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
-          ? AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS)
+          ? AbortSignal.timeout(CK_FETCH_TIMEOUT_MS)
           : undefined;
       const res = await fetchWithTimeout(CK_SEALED_URL, {
         headers,
@@ -1467,6 +1671,7 @@ async function fetchForgeAndFireOffers(portalConfig, productName) {
       ...(signal ? { signal } : {}),
     });
     if (!res.ok) {
+      recordStoreOutcome('direct:forgeandfire', false);
       return { offers: [], error: null, checked: true };
     }
     const html = await res.text();
@@ -1476,116 +1681,30 @@ async function fetchForgeAndFireOffers(portalConfig, productName) {
       productName,
       portalConfig
     );
+    recordStoreOutcome('direct:forgeandfire', true);
     return { offers, error: null, checked: true };
   } catch {
+    recordStoreOutcome('direct:forgeandfire', false);
     // Degrade silently on network/Cloudflare errors
     return { offers: [], error: null, checked: true };
   }
 }
 
-async function getSourcingOffers({
-  productName,
-  referenceLow = null,
-  forceRefresh = false,
-  runSerpApi = false,
-} = {}) {
-  await ensureSessionHydrated();
-  const cleanName = typeof productName === 'string' ? productName.trim() : '';
-  if (!cleanName) {
-    return {
-      productName: '',
-      referenceLow: null,
-      offers: [],
-      totalMatches: 0,
-      checkedCount: 0,
-      ebayChecked: false,
-      serpapiConfigured: false,
-      serpapiScanned: false,
-      serpapiError: null,
-      failedStores: [],
-      fetchedAt: Date.now(),
-    };
-  }
-
-  const { stores, ebay, serpapi, direct } = await getSourcingSettings();
-  const enabledStores = stores.filter((s) => s.enabled !== false);
-  const storeSig = enabledStores
-    .map((s) => `${s.domain}:${s.freeShipThreshold}:${s.flatShipping}:${s.currency}`)
-    .sort()
-    .join(',');
-  const ebayReady = Boolean(ebay?.enabled && ebay?.clientId && ebay?.clientSecret);
-  const ebaySig = ebayReady
-    ? `ebay:1:${ebay.minFeedbackPct}:${ebay.minFeedbackScore}:${ebay.requireTopRated}:${(ebay.pastSellers || []).join(';')}`
-    : 'ebay:0';
-  const directCk = direct?.cardKingdom || DEFAULT_DIRECT_PORTALS.cardKingdom;
-  const directFf = direct?.forgeAndFire || DEFAULT_DIRECT_PORTALS.forgeAndFire;
-  const directSig = `ck:${directCk.enabled ? 1 : 0}:${directCk.freeShipThreshold}:${directCk.flatShipping}|ff:${directFf.enabled ? 1 : 0}:${directFf.freeShipThreshold}:${directFf.flatShipping}`;
-  const cacheKey = `${cleanName.toLowerCase()}|${storeSig}|${ebaySig}|${directSig}`;
-
-  let rawResult = forceRefresh ? undefined : sourcingCache.get(cacheKey);
-  if (!rawResult) {
-    rawResult = await dedupeInflight(inflightRequests.sourcing, cacheKey, async () => {
-      const [shopifySettled, ebayRes, ckRes, ffRes] = await Promise.all([
-        Promise.allSettled(enabledStores.map((store) => fetchShopifyStoreOffers(store, cleanName))),
-        fetchEbayOffers(ebay, cleanName),
-        fetchCardKingdomOffers(directCk, cleanName, forceRefresh),
-        fetchForgeAndFireOffers(directFf, cleanName),
-      ]);
-
-      const collected = [];
-      const failedStores = [];
-      shopifySettled.forEach((entry, idx) => {
-        const store = enabledStores[idx];
-        if (entry.status === 'fulfilled') {
-          if (Array.isArray(entry.value?.offers)) {
-            collected.push(...entry.value.offers);
-          }
-          if (entry.value?.error) {
-            failedStores.push(store.name);
-          }
-        } else {
-          failedStores.push(store.name);
-        }
-      });
-
-      if (ebayRes?.checked) {
-        if (Array.isArray(ebayRes.offers)) {
-          collected.push(...ebayRes.offers);
-        }
-        if (ebayRes.error) {
-          failedStores.push('eBay');
-        }
-      }
-
-      if (ckRes?.checked && Array.isArray(ckRes.offers)) {
-        collected.push(...ckRes.offers);
-      }
-
-      if (ffRes?.checked && Array.isArray(ffRes.offers)) {
-        collected.push(...ffRes.offers);
-      }
-
-      const directCount = (directCk.enabled ? 1 : 0) + (directFf.enabled ? 1 : 0);
-      const result = {
-        offers: collected,
-        checkedCount: enabledStores.length + directCount,
-        ebayChecked: Boolean(ebayRes?.checked),
-        failedStores,
-        fetchedAt: Date.now(),
-      };
-      sourcingCache.set(cacheKey, result);
-      scheduleSessionPersist();
-      return result;
-    });
-  }
-
+async function appendSerpApiAndBuildSourcingResult({
+  rawResult,
+  cleanName,
+  referenceLow,
+  serpapi,
+  runSerpApi,
+  partial = false,
+}) {
   const serpapiConfigured = Boolean(serpapi?.enabled && serpapi?.apiKey);
   let serpapiOffers = [];
   let serpapiScanned = false;
   let serpapiError = null;
-  let failedStores = Array.isArray(rawResult.failedStores) ? rawResult.failedStores.slice() : [];
+  const failedStores = Array.isArray(rawResult.failedStores) ? rawResult.failedStores.slice() : [];
 
-  if (serpapiConfigured) {
+  if (serpapiConfigured && !partial) {
     const serpKey = buildSerpCacheKey(cleanName, serpapi);
     if (runSerpApi) {
       const serpRes = await fetchSerpApiOffers(serpApiConfigSafe(serpapi), cleanName);
@@ -1625,12 +1744,214 @@ async function getSourcingOffers({
     serpapiScanned,
     serpapiError,
     failedStores,
+    partial,
     fetchedAt: rawResult.fetchedAt,
   };
 }
 
+async function getSourcingOffers({
+  productName,
+  referenceLow = null,
+  forceRefresh = false,
+  runSerpApi = false,
+  softDeadlineMs = 0,
+  onUpdate = null,
+} = {}) {
+  await ensureSessionHydrated();
+  const cleanName = typeof productName === 'string' ? productName.trim() : '';
+  if (!cleanName) {
+    return {
+      productName: '',
+      referenceLow: null,
+      offers: [],
+      totalMatches: 0,
+      checkedCount: 0,
+      ebayChecked: false,
+      serpapiConfigured: false,
+      serpapiScanned: false,
+      serpapiError: null,
+      failedStores: [],
+      partial: false,
+      fetchedAt: Date.now(),
+    };
+  }
+
+  const { stores, ebay, serpapi, direct } = await getSourcingSettings();
+  const enabledStores = stores.filter((s) => s.enabled !== false);
+  const storeSig = enabledStores
+    .map((s) => `${s.domain}:${s.freeShipThreshold}:${s.flatShipping}:${s.currency}`)
+    .sort()
+    .join(',');
+  const ebayReady = Boolean(ebay?.enabled && ebay?.clientId && ebay?.clientSecret);
+  const ebaySig = ebayReady
+    ? `ebay:1:${ebay.minFeedbackPct}:${ebay.minFeedbackScore}:${ebay.requireTopRated}:${(ebay.pastSellers || []).join(';')}`
+    : 'ebay:0';
+  const directCk = direct?.cardKingdom || DEFAULT_DIRECT_PORTALS.cardKingdom;
+  const directFf = direct?.forgeAndFire || DEFAULT_DIRECT_PORTALS.forgeAndFire;
+  const directSig = `ck:${directCk.enabled ? 1 : 0}:${directCk.freeShipThreshold}:${directCk.flatShipping}|ff:${directFf.enabled ? 1 : 0}:${directFf.freeShipThreshold}:${directFf.flatShipping}`;
+  const cacheKey = `${cleanName.toLowerCase()}|${storeSig}|${ebaySig}|${directSig}`;
+
+  let rawResult = forceRefresh ? undefined : sourcingCache.get(cacheKey);
+  if (!rawResult) {
+    const directCount = (directCk.enabled ? 1 : 0) + (directFf.enabled ? 1 : 0);
+    const totalCheckedCount = enabledStores.length + directCount;
+    let liveState = sourcingInflightState.get(cacheKey);
+    if (!liveState) {
+      liveState = {
+        collected: [],
+        failedStores: [],
+        ebayChecked: false,
+      };
+      sourcingInflightState.set(cacheKey, liveState);
+    }
+
+    const completePromise = dedupeInflight(inflightRequests.sourcing, cacheKey, async () => {
+      try {
+        const shopifyPromises = enabledStores.map((store) => {
+          const healthKey = `shopify:${store.domain}`;
+          if (isStoreInCooldown(healthKey, forceRefresh)) {
+            liveState.failedStores.push(store.name);
+            return Promise.resolve({ offers: [], error: 'cooldown', skipped: true });
+          }
+          return fetchShopifyStoreOffers(store, cleanName)
+            .then((res) => {
+              if (Array.isArray(res?.offers)) {
+                liveState.collected.push(...res.offers);
+              }
+              if (res?.error) {
+                liveState.failedStores.push(store.name);
+                recordStoreOutcome(healthKey, false);
+              } else {
+                recordStoreOutcome(healthKey, true);
+              }
+              return res;
+            })
+            .catch((err) => {
+              liveState.failedStores.push(store.name);
+              recordStoreOutcome(healthKey, false);
+              return { offers: [], error: err?.message || 'Request failed' };
+            });
+        });
+
+        const ebayPromise = fetchEbayOffers(ebay, cleanName).then((ebayRes) => {
+          if (ebayRes?.checked) {
+            liveState.ebayChecked = true;
+            if (Array.isArray(ebayRes.offers)) {
+              liveState.collected.push(...ebayRes.offers);
+            }
+            if (ebayRes.error) {
+              liveState.failedStores.push('eBay');
+            }
+          }
+          return ebayRes;
+        });
+
+        const ckPromise = fetchCardKingdomOffers(directCk, cleanName, forceRefresh).then((ckRes) => {
+          if (ckRes?.checked && Array.isArray(ckRes.offers)) {
+            liveState.collected.push(...ckRes.offers);
+          }
+          return ckRes;
+        });
+
+        const ffPromise = isStoreInCooldown('direct:forgeandfire', forceRefresh)
+          ? Promise.resolve({ offers: [], error: null, checked: Boolean(directFf?.enabled) })
+          : fetchForgeAndFireOffers(directFf, cleanName).then((ffRes) => {
+              if (ffRes?.checked && Array.isArray(ffRes.offers)) {
+                liveState.collected.push(...ffRes.offers);
+              }
+              return ffRes;
+            });
+
+        await Promise.allSettled([...shopifyPromises, ebayPromise, ckPromise, ffPromise]);
+
+        const result = {
+          offers: liveState.collected.slice(),
+          checkedCount: totalCheckedCount,
+          ebayChecked: liveState.ebayChecked,
+          failedStores: liveState.failedStores.slice(),
+          fetchedAt: Date.now(),
+        };
+        sourcingCache.set(cacheKey, result);
+        scheduleSessionPersist();
+        return result;
+      } finally {
+        sourcingInflightState.delete(cacheKey);
+      }
+    });
+
+    const deadlineMs = Number(softDeadlineMs) > 0 ? Number(softDeadlineMs) : 0;
+    if (deadlineMs > 0) {
+      let timer = null;
+      const timeoutToken = Symbol('soft_deadline');
+      const raceResult = await Promise.race([
+        completePromise,
+        new Promise((resolve) => {
+          timer = setTimeout(() => resolve(timeoutToken), deadlineMs);
+          timer.unref?.();
+        }),
+      ]);
+      if (timer != null) clearTimeout(timer);
+
+      if (raceResult === timeoutToken) {
+        const interimRaw = {
+          offers: liveState.collected.slice(),
+          checkedCount: totalCheckedCount,
+          ebayChecked: liveState.ebayChecked,
+          failedStores: liveState.failedStores.slice(),
+          fetchedAt: Date.now(),
+        };
+        if (typeof onUpdate === 'function') {
+          completePromise
+            .then(async (finalRaw) => {
+              const finalResult = await appendSerpApiAndBuildSourcingResult({
+                rawResult: finalRaw,
+                cleanName,
+                referenceLow,
+                serpapi,
+                runSerpApi,
+                partial: false,
+              });
+              onUpdate(finalResult);
+            })
+            .catch(() => {});
+        }
+        return appendSerpApiAndBuildSourcingResult({
+          rawResult: interimRaw,
+          cleanName,
+          referenceLow,
+          serpapi,
+          runSerpApi: false,
+          partial: true,
+        });
+      }
+      rawResult = raceResult;
+    } else {
+      rawResult = await completePromise;
+    }
+  }
+
+  return appendSerpApiAndBuildSourcingResult({
+    rawResult,
+    cleanName,
+    referenceLow,
+    serpapi,
+    runSerpApi,
+    partial: false,
+  });
+}
+
 function serpApiConfigSafe(cfg) {
   return mergeSerpApiSettings(cfg);
+}
+
+if (typeof chrome !== 'undefined' && chrome?.runtime?.onConnect) {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (port?.name !== 'sidepanel') return;
+    activeSidepanelPorts.add(port);
+    port.onDisconnect?.addListener(() => {
+      activeSidepanelPorts.delete(port);
+    });
+  });
 }
 
 if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
@@ -1638,10 +1959,20 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
     if (!message) return false;
 
     if (message.type === 'GET_COMPARISON') {
-      getComparison(message.url, Boolean(message.forceRefresh))
+      getComparison(message.url, Boolean(message.forceRefresh), {
+        includeTcgInventory: Boolean(message.includeTcgInventory),
+        prefetchPhase2: Boolean(message.prefetchPhase2),
+      })
         .then((result) => sendResponse({ ok: true, result }))
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
       return true; // keep message channel open for async response
+    }
+
+    if (message.type === 'GET_SELLER_INVENTORY') {
+      getTcgplayerSellerInventory(message.tcgplayerId ?? null, Boolean(message.forceRefresh))
+        .then((result) => sendResponse({ ok: true, result }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
+      return true;
     }
 
     if (message.type === 'GET_HISTORY') {
@@ -1657,11 +1988,30 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
     }
 
     if (message.type === 'GET_SOURCING') {
+      const requestId = message.requestId ?? null;
+      const productName = message.productName || '';
+      const softDeadlineMs =
+        typeof message.softDeadlineMs === 'number' && message.softDeadlineMs > 0
+          ? message.softDeadlineMs
+          : 0;
       getSourcingOffers({
-        productName: message.productName || '',
+        productName,
         referenceLow: message.referenceLow ?? null,
         forceRefresh: Boolean(message.forceRefresh),
         runSerpApi: false,
+        softDeadlineMs,
+        onUpdate: (finalResult) => {
+          chrome.runtime
+            .sendMessage({
+              type: 'SOURCING_UPDATE',
+              requestId,
+              productName,
+              result: finalResult,
+            })
+            .catch(() => {
+              // Side panel may have closed before slower stores settled
+            });
+        },
       })
         .then((result) => sendResponse({ ok: true, result }))
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
@@ -1709,6 +2059,9 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
 function notifyActiveTabChanged(url, windowId = null) {
   const winKey = windowId ?? '__default__';
   lastNotifiedByWindow.set(winKey, urlIdentity(url));
+  if (activeSidepanelPorts.size > 0 && parseProductUrl(url).site) {
+    getComparison(url, false, { prefetchPhase2: true }).catch(() => null);
+  }
   chrome.runtime
     .sendMessage({ type: 'ACTIVE_TAB_CHANGED', url: url || '', windowId: windowId ?? null })
     .catch(() => {
@@ -1772,6 +2125,10 @@ function resetMemoryCachesOnlyForTesting() {
   tcgHistoryCache.clear();
   mpRawHistoryCache.clear();
   sourcingCache.clear();
+  mpSlugToSealedId.clear();
+  sourcingInflightState.clear();
+  storeHealth.clear();
+  activeSidepanelPorts.clear();
   ebayTokenState = { clientId: null, accessToken: null, expiresAt: 0 };
   tcgSignedOutUntil = 0;
   sourcingSettingsCache = null;
@@ -1779,6 +2136,7 @@ function resetMemoryCachesOnlyForTesting() {
   sessionHydrationPromise = null;
   sessionPersistPromise = null;
   lastNotifiedByWindow.clear();
+  inflightRequests.comparison.clear();
   inflightRequests.tcgDetails.clear();
   inflightRequests.tcgListings.clear();
   inflightRequests.tcgSales.clear();
@@ -1806,10 +2164,12 @@ async function flushBackgroundRefreshesForTesting() {
 
 export {
   TtlCache,
+  SOURCING_SOFT_DEADLINE_MS,
   rebuildIndexes,
   ensureManaPoolCatalog,
   ensureCardKingdomCatalog,
   fetchTcgplayerDepth,
+  getTcgplayerSellerInventory,
   getPriceHistory,
   getComparison,
   getSourcingOffers,

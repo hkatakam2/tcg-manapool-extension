@@ -125,6 +125,7 @@ function createSidepanelMock({ initialUrl, sendMessage }) {
     getEl,
     setActiveUrl(u) { activeUrl = u; },
     emitTabChanged(url) { onMessageListener?.({ type: 'ACTIVE_TAB_CHANGED', url, windowId: 1 }); },
+    emitMessage(msg) { onMessageListener?.(msg); },
     flushRaf() {
       const batch = Array.from(rafMap.values());
       rafMap.clear();
@@ -235,3 +236,88 @@ test('sidepanel delays skeleton for slow loads and batches history hover with rA
   assert.equal(mock.counters.skeletons, 1);
   await sleep(80);
 });
+
+test('sidepanel updates #my-inventory-slot asynchronously and applies SOURCING_UPDATE only when top 2 change', async () => {
+  const url = 'https://www.tcgplayer.com/product/238746/afr-pack';
+  let lastSourcingRequestId = null;
+
+  const mock = createSidepanelMock({
+    initialUrl: url,
+    sendMessage: async (msg) => {
+      if (msg.type === 'GET_COMPARISON') {
+        const comp = makeSampleComparison(msg.url);
+        comp.sellerInventory = { tcgplayer: null, manapool: { status: 'signed_out' } };
+        comp.tcgInventoryPending = true;
+        return { ok: true, result: comp };
+      }
+      if (msg.type === 'GET_SELLER_INVENTORY') {
+        await sleep(30);
+        return {
+          ok: true,
+          result: { status: 'listed', quantity: 7, landedPrice: 39.5, manageUrl: 'https://store.tcgplayer.com/admin/product/manage/238746' },
+        };
+      }
+      if (msg.type === 'GET_HISTORY') {
+        return { ok: true, result: makeSampleHistory() };
+      }
+      if (msg.type === 'GET_SOURCING') {
+        lastSourcingRequestId = msg.requestId;
+        return {
+          ok: true,
+          result: {
+            productName: 'AFR Collector Pack',
+            partial: true,
+            checkedCount: 3,
+            offers: [
+              { storeName: 'Fast Shop', title: 'AFR Collector Pack', landedPrice: 35, itemPrice: 35, shippingPrice: 0, deltaVsMarket: -5, url: 'https://fast.example/p/1' },
+            ],
+          },
+        };
+      }
+      return { ok: true };
+    },
+  });
+
+  await mountSidepanel(mock);
+  await sleep(60);
+
+  // Decoupled inventory slot should now contain qty 7
+  const invSlot = mock.getEl('my-inventory-slot');
+  assert.match(invSlot.innerHTML, /TCG 7/);
+
+  // Same top-2 signature -> skip redundant buy-elsewhere DOM writes
+  mock.resetCounters();
+  mock.emitMessage({
+    type: 'SOURCING_UPDATE',
+    requestId: lastSourcingRequestId,
+    productName: 'AFR Collector Pack',
+    result: {
+      productName: 'AFR Collector Pack',
+      partial: false,
+      checkedCount: 3,
+      offers: [
+        { storeName: 'Fast Shop', title: 'AFR Collector Pack', landedPrice: 35, itemPrice: 35, shippingPrice: 0, deltaVsMarket: -5, url: 'https://fast.example/p/1' },
+      ],
+    },
+  });
+  assert.equal(mock.counters.innerHtmlWrites, 0, 'unchanged top 2 should skip DOM write');
+
+  // New better offer arrives -> updates buy-elsewhere badge and body
+  mock.emitMessage({
+    type: 'SOURCING_UPDATE',
+    requestId: lastSourcingRequestId,
+    productName: 'AFR Collector Pack',
+    result: {
+      productName: 'AFR Collector Pack',
+      partial: false,
+      checkedCount: 3,
+      offers: [
+        { storeName: 'Slow Winner', title: 'AFR Collector Pack', landedPrice: 28, itemPrice: 28, shippingPrice: 0, deltaVsMarket: -12, url: 'https://slow.example/p/1' },
+        { storeName: 'Fast Shop', title: 'AFR Collector Pack', landedPrice: 35, itemPrice: 35, shippingPrice: 0, deltaVsMarket: -5, url: 'https://fast.example/p/1' },
+      ],
+    },
+  });
+  assert.equal(mock.counters.innerHtmlWrites > 0, true, 'changed top 2 should re-render Buy Elsewhere');
+  assert.match(mock.getEl('buy-elsewhere-body').innerHTML, /Slow Winner/);
+});
+
