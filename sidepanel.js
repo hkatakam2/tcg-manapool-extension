@@ -9,11 +9,11 @@ import { formatMarketDeltaCue } from './lib/inventory.js';
 import {
   buildSparklineModel,
   formatCompactRange,
+  formatShortChartDate,
   resolveHistoryHover,
 } from './lib/history.js';
 
 const HISTORY_WINDOW_KEYS = ['1M', '3M', '6M', '1Y'];
-const HISTORY_HOVER_DEFAULT_TEXT = 'Hover chart for date, price & qty';
 
 const TEST_TCG_URL =
   'https://www.tcgplayer.com/product/238746/magic-adventures-in-the-forgotten-realms-adventures-in-the-forgotten-realms-collector-booster-pack?Language=English';
@@ -804,7 +804,10 @@ function renderHistorySparklineSvg(tcg, mp) {
       : '';
 
   return `
-    <div id="history-hover-bar" class="history-hover-bar mono">${HISTORY_HOVER_DEFAULT_TEXT}</div>
+    <div id="history-hover-bar" class="history-hover-bar mono">
+      <div id="history-hover-tcg" class="history-hover-col col-divider"><span>Hover chart</span></div>
+      <div id="history-hover-mp" class="history-hover-col"><span>Date · price · qty</span></div>
+    </div>
     <div class="history-chart-wrap">
       <div class="history-axis-labels mono">
         <span>${escapeHtml(maxLabel)}</span>
@@ -895,20 +898,13 @@ function renderHistoryCard() {
   `;
 }
 
-function formatHoverPointText(prefix, point, cls) {
+function formatHoverColHtml(point, cls) {
+  if (!point) {
+    return `<span class="hover-empty">No sale</span>`;
+  }
+  const dateLabel = formatShortChartDate(point.ts) || point.date;
   const qtyText = point.quantity != null && point.quantity > 0 ? ` (${point.quantity}u)` : '';
-  return `<span class="${cls}">${prefix} ${fmtMoney(point.price)}${qtyText}</span>`;
-}
-
-function formatHoverReadoutHtml(hover) {
-  const parts = [`<strong class="hover-date">${escapeHtml(hover.dateLabel || hover.date)}</strong>`];
-  if (hover.tcg) {
-    parts.push(formatHoverPointText('T', hover.tcg, 'hover-tcg'));
-  }
-  if (hover.mp) {
-    parts.push(formatHoverPointText('M', hover.mp, 'hover-mp'));
-  }
-  return parts.join(' <span class="trend-sep">·</span> ');
+  return `<strong class="hover-date">${escapeHtml(dateLabel)}</strong><span class="${cls}">${fmtMoney(point.price)}${qtyText}</span>`;
 }
 
 function clearHistoryHover() {
@@ -918,8 +914,10 @@ function clearHistoryHover() {
   if (tcgDot) tcgDot.classList.add('hidden');
   const mpDot = document.getElementById('history-dot-mp');
   if (mpDot) mpDot.classList.add('hidden');
-  const hoverBar = document.getElementById('history-hover-bar');
-  if (hoverBar) hoverBar.textContent = HISTORY_HOVER_DEFAULT_TEXT;
+  const tcgCol = document.getElementById('history-hover-tcg');
+  if (tcgCol) tcgCol.innerHTML = '<span>Hover chart</span>';
+  const mpCol = document.getElementById('history-hover-mp');
+  if (mpCol) mpCol.innerHTML = '<span>Date · price · qty</span>';
 }
 
 function applyHistoryHover(event) {
@@ -941,7 +939,8 @@ function applyHistoryHover(event) {
   const crosshair = document.getElementById('history-crosshair');
   const tcgDot = document.getElementById('history-dot-tcg');
   const mpDot = document.getElementById('history-dot-mp');
-  const hoverBar = document.getElementById('history-hover-bar');
+  const tcgCol = document.getElementById('history-hover-tcg');
+  const mpCol = document.getElementById('history-hover-mp');
 
   if (crosshair) {
     crosshair.setAttribute('x1', String(hover.x));
@@ -966,7 +965,8 @@ function applyHistoryHover(event) {
     }
   }
   if (layer) layer.classList.remove('hidden');
-  if (hoverBar) hoverBar.innerHTML = formatHoverReadoutHtml(hover);
+  if (tcgCol) tcgCol.innerHTML = formatHoverColHtml(hover.tcg, 'hover-tcg');
+  if (mpCol) mpCol.innerHTML = formatHoverColHtml(hover.mp, 'hover-mp');
 }
 
 function wireHistoryEvents() {
