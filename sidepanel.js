@@ -9,6 +9,8 @@ import { formatMarketDeltaCue } from './lib/inventory.js';
 import {
   buildSparklineModel,
   formatCompactRange,
+  formatShortChartDate,
+  resolveHistoryHover,
 } from './lib/history.js';
 
 const HISTORY_WINDOW_KEYS = ['1M', '3M', '6M', '1Y'];
@@ -32,6 +34,7 @@ const state = {
   sourcing: null,
   sourcingLoading: false,
   sourcingError: null,
+  currentSparklineModel: null,
 };
 
 const contentEl = document.getElementById('content');
@@ -208,6 +211,7 @@ async function loadForUrl(url, forceRefresh = false) {
   state.sourcing = null;
   state.sourcingLoading = false;
   state.sourcingError = null;
+  state.currentSparklineModel = null;
   if (forceRefresh) refreshBtn.classList.add('spinning');
   render();
 
@@ -831,10 +835,12 @@ function renderMyInventoryCard(c) {
 }
 
 function renderHistorySparklineSvg(tcg, mp) {
-  const model = buildSparklineModel({ tcg, mp, width: 324, height: 40, padX: 4, padY: 5 });
+  const model = buildSparklineModel({ tcg, mp, width: 344, height: 68, padX: 6, padY: 6 });
   if (!model.hasData) {
+    state.currentSparklineModel = null;
     return `<div class="history-empty">No landed sales recorded in this timeframe.</div>`;
   }
+  state.currentSparklineModel = model;
 
   const maxLabel = formatCompactRange(model.maxPrice, model.maxPrice);
   const minLabel = formatCompactRange(model.minPrice, model.minPrice);
@@ -854,19 +860,37 @@ function renderHistorySparklineSvg(tcg, mp) {
         ? `<circle class="spark-dot spark-mp-dot" cx="${model.mp.dot.cx}" cy="${model.mp.dot.cy}" r="2.4" />`
         : '';
 
+  const ticks = Array.isArray(model.dateTicks) ? model.dateTicks : [];
+  const ticksHtml =
+    ticks.length > 0
+      ? `<div class="history-date-ticks mono${ticks.length === 1 ? ' single' : ''}">${ticks
+          .map((t) => `<span>${escapeHtml(t.label)}</span>`)
+          .join('')}</div>`
+      : '';
+
   return `
+    <div id="history-hover-bar" class="history-hover-bar mono">
+      <div id="history-hover-tcg" class="history-hover-col col-divider"><span>Hover chart</span></div>
+      <div id="history-hover-mp" class="history-hover-col"><span>Date · price · qty</span></div>
+    </div>
     <div class="history-chart-wrap">
       <div class="history-axis-labels mono">
         <span>${escapeHtml(maxLabel)}</span>
         ${sameBounds ? '' : `<span>${escapeHtml(minLabel)}</span>`}
       </div>
-      <svg class="history-sparkline" viewBox="0 0 ${model.width} ${model.height}" preserveAspectRatio="none" role="img" aria-label="Price history sparkline">
-        <line class="spark-grid" x1="0" y1="5" x2="${model.width}" y2="5" />
-        <line class="spark-grid" x1="0" y1="${model.height - 5}" x2="${model.width}" y2="${model.height - 5}" />
+      <svg id="history-sparkline-svg" class="history-sparkline" viewBox="0 0 ${model.width} ${model.height}" role="img" aria-label="Price history sparkline">
+        <line class="spark-grid" x1="0" y1="6" x2="${model.width}" y2="6" />
+        <line class="spark-grid" x1="0" y1="${model.height - 6}" x2="${model.width}" y2="${model.height - 6}" />
         ${tcgShape}
         ${mpShape}
+        <g id="history-hover-layer" class="spark-hover-layer hidden">
+          <line id="history-crosshair" class="spark-crosshair" x1="0" y1="0" x2="0" y2="${model.height}" />
+          <circle id="history-dot-tcg" class="spark-active-dot spark-tcg-dot hidden" r="3" />
+          <circle id="history-dot-mp" class="spark-active-dot spark-mp-dot hidden" r="3" />
+        </g>
       </svg>
     </div>
+    ${ticksHtml}
   `;
 }
 
@@ -894,6 +918,7 @@ function renderHistoryBodyInner() {
   const isLoading = Boolean(state.historyLoading[winKey]);
 
   if (isLoading && !data) {
+    state.currentSparklineModel = null;
     return `
       <div class="history-loading">
         <div class="skeleton history-skeleton"></div>
@@ -938,6 +963,77 @@ function renderHistoryCard() {
   `;
 }
 
+function formatHoverColHtml(point, cls) {
+  if (!point) {
+    return `<span class="hover-empty">No sale</span>`;
+  }
+  const dateLabel = formatShortChartDate(point.ts) || point.date;
+  const qtyText = point.quantity != null && point.quantity > 0 ? ` (${point.quantity}u)` : '';
+  return `<strong class="hover-date">${escapeHtml(dateLabel)}</strong><span class="${cls}">${fmtMoney(point.price)}${qtyText}</span>`;
+}
+
+function clearHistoryHover() {
+  const layer = document.getElementById('history-hover-layer');
+  if (layer) layer.classList.add('hidden');
+  const tcgDot = document.getElementById('history-dot-tcg');
+  if (tcgDot) tcgDot.classList.add('hidden');
+  const mpDot = document.getElementById('history-dot-mp');
+  if (mpDot) mpDot.classList.add('hidden');
+  const tcgCol = document.getElementById('history-hover-tcg');
+  if (tcgCol) tcgCol.innerHTML = '<span>Hover chart</span>';
+  const mpCol = document.getElementById('history-hover-mp');
+  if (mpCol) mpCol.innerHTML = '<span>Date · price · qty</span>';
+}
+
+function applyHistoryHover(event) {
+  const model = state.currentSparklineModel;
+  const svg = document.getElementById('history-sparkline-svg');
+  if (!model?.hasData || !svg) return;
+
+  const rect = svg.getBoundingClientRect();
+  if (!rect || rect.width <= 0) return;
+
+  const svgX = ((event.clientX - rect.left) / rect.width) * model.width;
+  const hover = resolveHistoryHover(model, svgX);
+  if (!hover) {
+    clearHistoryHover();
+    return;
+  }
+
+  const layer = document.getElementById('history-hover-layer');
+  const crosshair = document.getElementById('history-crosshair');
+  const tcgDot = document.getElementById('history-dot-tcg');
+  const mpDot = document.getElementById('history-dot-mp');
+  const tcgCol = document.getElementById('history-hover-tcg');
+  const mpCol = document.getElementById('history-hover-mp');
+
+  if (crosshair) {
+    crosshair.setAttribute('x1', String(hover.x));
+    crosshair.setAttribute('x2', String(hover.x));
+  }
+  if (tcgDot) {
+    if (hover.tcg) {
+      tcgDot.setAttribute('cx', String(hover.tcg.x));
+      tcgDot.setAttribute('cy', String(hover.tcg.y));
+      tcgDot.classList.remove('hidden');
+    } else {
+      tcgDot.classList.add('hidden');
+    }
+  }
+  if (mpDot) {
+    if (hover.mp) {
+      mpDot.setAttribute('cx', String(hover.mp.x));
+      mpDot.setAttribute('cy', String(hover.mp.y));
+      mpDot.classList.remove('hidden');
+    } else {
+      mpDot.classList.add('hidden');
+    }
+  }
+  if (layer) layer.classList.remove('hidden');
+  if (tcgCol) tcgCol.innerHTML = formatHoverColHtml(hover.tcg, 'hover-tcg');
+  if (mpCol) mpCol.innerHTML = formatHoverColHtml(hover.mp, 'hover-mp');
+}
+
 function wireHistoryEvents() {
   const cardEl = document.getElementById('history-card');
   if (cardEl && !cardEl.dataset.bound) {
@@ -952,6 +1048,20 @@ function wireHistoryEvents() {
       if (!state.historyByWindow[winKey]) {
         loadHistory(winKey, false);
       }
+    });
+    cardEl.addEventListener('pointermove', (event) => {
+      const svg = event.target.closest('#history-sparkline-svg');
+      if (!svg) return;
+      applyHistoryHover(event);
+    });
+    cardEl.addEventListener('pointerout', (event) => {
+      const svg = event.target.closest('#history-sparkline-svg');
+      if (!svg) return;
+      if (svg.contains(event.relatedTarget)) return;
+      clearHistoryHover();
+    });
+    cardEl.addEventListener('pointerleave', () => {
+      clearHistoryHover();
     });
   }
 }
