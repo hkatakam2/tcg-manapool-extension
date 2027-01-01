@@ -2,9 +2,11 @@ import {
   DEFAULT_SHOPIFY_STORES,
   DEFAULT_EBAY_CONFIG,
   DEFAULT_SERPAPI_CONFIG,
+  DEFAULT_DIRECT_PORTALS,
   normalizeStoreDomain,
   mergeEbaySettings,
   mergeSerpApiSettings,
+  mergeDirectPortalSettings,
 } from './lib/sourcing.js';
 
 let stores = [];
@@ -13,7 +15,9 @@ let serpapi = {
   ...DEFAULT_SERPAPI_CONFIG,
   trustedMerchants: DEFAULT_SERPAPI_CONFIG.trustedMerchants.slice(),
 };
+let direct = mergeDirectPortalSettings(DEFAULT_DIRECT_PORTALS);
 
+const directListEl = document.getElementById('direct-list');
 const listEl = document.getElementById('store-list');
 const statusEl = document.getElementById('status');
 
@@ -63,6 +67,36 @@ function renderSerpApiForm() {
   serpMerchantsEl.value = (serpapi.trustedMerchants || []).join(', ');
 }
 
+function renderDirectPortals() {
+  const entries = [
+    { key: 'cardKingdom', label: 'api.cardkingdom.com' },
+    { key: 'forgeAndFire', label: 'forgeandfiregaming.com' },
+  ];
+  directListEl.innerHTML = entries
+    .map(({ key, label }) => {
+      const cfg = direct[key] || DEFAULT_DIRECT_PORTALS[key];
+      return `
+        <div class="store-row" data-direct-key="${key}">
+          <label class="store-toggle">
+            <input type="checkbox" class="direct-enabled-input" ${cfg.enabled !== false ? 'checked' : ''} />
+            <span>${escapeHtml(cfg.name)}</span>
+          </label>
+          <span class="store-domain" title="${escapeHtml(label)}">${escapeHtml(label)}</span>
+          <label class="num-wrap" title="Free shipping threshold ($, 0 = never free)">
+            <span>≥$</span>
+            <input type="number" class="direct-threshold-input" min="0" step="1" value="${escapeHtml(cfg.freeShipThreshold)}" />
+          </label>
+          <label class="num-wrap" title="Flat shipping ($)">
+            <span>+$</span>
+            <input type="number" class="direct-ship-input" min="0" step="0.01" value="${escapeHtml(cfg.flatShipping)}" />
+          </label>
+          <span></span>
+        </div>
+      `;
+    })
+    .join('');
+}
+
 function collectEbayDraft() {
   const pastSellers = ebayPastSellersEl.value
     .split(',')
@@ -91,6 +125,24 @@ function collectSerpApiDraft() {
     apiKey: serpApiKeyEl.value,
     trustedMerchants,
   });
+}
+
+function collectDirectDraft() {
+  const draft = {};
+  directListEl.querySelectorAll('.store-row').forEach((row) => {
+    const key = row.dataset.directKey;
+    const base = direct[key] || DEFAULT_DIRECT_PORTALS[key];
+    const enabled = row.querySelector('.direct-enabled-input')?.checked !== false;
+    const threshold = Number(row.querySelector('.direct-threshold-input')?.value);
+    const flat = Number(row.querySelector('.direct-ship-input')?.value);
+    draft[key] = {
+      ...base,
+      enabled,
+      freeShipThreshold: Number.isFinite(threshold) && threshold >= 0 ? threshold : base.freeShipThreshold,
+      flatShipping: Number.isFinite(flat) && flat >= 0 ? flat : base.flatShipping,
+    };
+  });
+  return mergeDirectPortalSettings(draft);
 }
 
 function collectStoreDraft() {
@@ -187,6 +239,7 @@ document.getElementById('add-btn').addEventListener('click', () => {
 
 document.getElementById('reset-btn').addEventListener('click', () => {
   stores = DEFAULT_SHOPIFY_STORES.map((s) => ({ ...s }));
+  direct = mergeDirectPortalSettings(DEFAULT_DIRECT_PORTALS);
   const currentEbay = collectEbayDraft();
   ebay = {
     ...DEFAULT_EBAY_CONFIG,
@@ -202,6 +255,7 @@ document.getElementById('reset-btn').addEventListener('click', () => {
   };
   renderEbayForm();
   renderSerpApiForm();
+  renderDirectPortals();
   renderStores();
   setStatus('Reset stores and trust rules to defaults (kept API keys) — click Save settings to persist.', 'ok');
 });
@@ -210,12 +264,14 @@ document.getElementById('save-btn').addEventListener('click', async () => {
   const storeDraft = collectStoreDraft();
   const ebayDraft = collectEbayDraft();
   const serpDraft = collectSerpApiDraft();
+  const directDraft = collectDirectDraft();
   try {
     const response = await chrome.runtime.sendMessage({
       type: 'SAVE_SOURCING_SETTINGS',
       stores: storeDraft,
       ebay: ebayDraft,
       serpapi: serpDraft,
+      direct: directDraft,
     });
     if (!response?.ok) {
       throw new Error(response?.error || 'Could not save settings');
@@ -223,8 +279,10 @@ document.getElementById('save-btn').addEventListener('click', async () => {
     stores = response.stores.map((s) => ({ ...s }));
     ebay = mergeEbaySettings(response.ebay);
     serpapi = mergeSerpApiSettings(response.serpapi);
+    direct = mergeDirectPortalSettings(response.direct);
     renderEbayForm();
     renderSerpApiForm();
+    renderDirectPortals();
     renderStores();
     setStatus('Saved! Open or refresh a product page to see updated Buy Elsewhere results.', 'ok');
   } catch (err) {
@@ -243,6 +301,7 @@ document.getElementById('save-btn').addEventListener('click', async () => {
       }
       ebay = mergeEbaySettings(response.ebay);
       serpapi = mergeSerpApiSettings(response.serpapi);
+      direct = mergeDirectPortalSettings(response.direct);
     } else {
       stores = DEFAULT_SHOPIFY_STORES.map((s) => ({ ...s }));
     }
@@ -251,5 +310,6 @@ document.getElementById('save-btn').addEventListener('click', async () => {
   }
   renderEbayForm();
   renderSerpApiForm();
+  renderDirectPortals();
   renderStores();
 })();
