@@ -500,35 +500,41 @@ test('getSourcingOffers fetches enabled Shopify stores in parallel, tolerates fa
   const mockChrome = createMockChromeStorage();
   globalThis.chrome = { storage: mockChrome.storage };
 
-  await saveSourcingSettings([
-    {
-      id: 'kollect-korner',
-      name: 'Kollect Korner',
-      domain: 'kollectkorner.com',
-      enabled: true,
-      freeShipThreshold: 75,
-      flatShipping: 9.99,
-      currency: 'USD',
+  await saveSourcingSettings({
+    stores: [
+      {
+        id: 'kollect-korner',
+        name: 'Kollect Korner',
+        domain: 'kollectkorner.com',
+        enabled: true,
+        freeShipThreshold: 75,
+        flatShipping: 9.99,
+        currency: 'USD',
+      },
+      {
+        id: 'boardtopia',
+        name: 'Boardtopia',
+        domain: 'boardtopiagames.com',
+        enabled: true,
+        freeShipThreshold: 150,
+        flatShipping: 9.99,
+        currency: 'USD',
+      },
+      {
+        id: 'unplugged-gaming',
+        name: 'Unplugged Gaming',
+        domain: 'unpluggedgamestore.com',
+        enabled: true,
+        freeShipThreshold: 150,
+        flatShipping: 9.99,
+        currency: 'USD',
+      },
+    ],
+    direct: {
+      cardKingdom: { enabled: false },
+      forgeAndFire: { enabled: false },
     },
-    {
-      id: 'boardtopia',
-      name: 'Boardtopia',
-      domain: 'boardtopiagames.com',
-      enabled: true,
-      freeShipThreshold: 150,
-      flatShipping: 9.99,
-      currency: 'USD',
-    },
-    {
-      id: 'unplugged-gaming',
-      name: 'Unplugged Gaming',
-      domain: 'unpluggedgamestore.com',
-      enabled: true,
-      freeShipThreshold: 150,
-      flatShipping: 9.99,
-      currency: 'USD',
-    },
-  ]);
+  });
 
   let fetchCount = 0;
   globalThis.fetch = async (url) => {
@@ -866,6 +872,95 @@ test('getSourcingOffers never calls SerpApi automatically, scans on demand, filt
   assert.equal(autoCached.serpapiScanned, true);
   assert.equal(autoCached.offers[0].storeName, 'Best Buy');
 });
+
+test('getSourcingOffers fetches Card Kingdom catalog once (cached 15m), parses Forge & Fire, and degrades on Cloudflare', async () => {
+  resetCachesForTesting();
+  const mockChrome = createMockChromeStorage();
+  globalThis.chrome = { storage: mockChrome.storage };
+
+  await saveSourcingSettings({
+    stores: [],
+    ebay: { enabled: false, clientId: '', clientSecret: '', pastSellers: [], minFeedbackPct: 99.5, minFeedbackScore: 1000, requireTopRated: true },
+    serpapi: { enabled: false, apiKey: '', trustedMerchants: [] },
+    direct: {
+      cardKingdom: { enabled: true, freeShipThreshold: 0, flatShipping: 9.99 },
+      forgeAndFire: { enabled: true, freeShipThreshold: 0, flatShipping: 5.0 },
+    },
+  });
+
+  let ckCalls = 0;
+  let ffCalls = 0;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api.cardkingdom.com/api/sealed_pricelist')) {
+      ckCalls += 1;
+      return makeJsonResponse({
+        meta: { base_url: 'https://www.cardkingdom.com/' },
+        data: [
+          {
+            id: 1,
+            url: 'mtg-sealed/foundations-play-booster-box',
+            name: 'Foundations Play Booster Box',
+            edition: 'Foundations',
+            price_retail: '125.00',
+            qty_retail: 5,
+          },
+          {
+            id: 2,
+            url: 'mtg-sealed/bloomburrow-play-booster-box',
+            name: 'Bloomburrow Play Booster Box',
+            edition: 'Bloomburrow',
+            price_retail: '130.00',
+            qty_retail: 4,
+          },
+        ],
+      });
+    }
+    if (u.includes('forgeandfiregaming.com/search.php')) {
+      ffCalls += 1;
+      if (ffCalls === 1) {
+        return new Response(
+          `<article class="card" data-name="Foundations Play Booster Display" data-product-price="124.99">
+            <h4 class="card-title"><a href="/magic/fdn-play/">Foundations Play Booster Display</a></h4>
+          </article>`,
+          { status: 200, headers: { 'content-type': 'text/html' } }
+        );
+      }
+      // Second product simulates Cloudflare 403 challenge -> degrade silently
+      return new Response('<html><title>Just a moment...</title></html>', { status: 403 });
+    }
+    // Any remaining enabled default Shopify stores return empty
+    return makeJsonResponse({ resources: { results: { products: [] } } });
+  };
+
+  const fdn = await getSourcingOffers({
+    productName: 'Foundations - Play Booster Box',
+    referenceLow: 142.0,
+    runSerpApi: false,
+  });
+  assert.equal(ckCalls, 1);
+  assert.equal(ffCalls, 1);
+  assert.equal(fdn.offers.length, 2);
+  assert.equal(fdn.offers[0].storeName, 'Forge & Fire');
+  assert.equal(fdn.offers[0].landedPrice, 129.99);
+  assert.equal(fdn.offers[1].storeName, 'Card Kingdom');
+  assert.equal(fdn.offers[1].landedPrice, 134.99);
+  assert.equal(fdn.failedStores.length, 0);
+
+  // Second product reuses Card Kingdom catalog cache (ckCalls stays 1) and ignores FF Cloudflare 403
+  const blb = await getSourcingOffers({
+    productName: 'Bloomburrow - Play Booster Box',
+    referenceLow: 155.0,
+    runSerpApi: false,
+  });
+  assert.equal(ckCalls, 1);
+  assert.equal(ffCalls, 2);
+  assert.equal(blb.offers.length, 1);
+  assert.equal(blb.offers[0].storeName, 'Card Kingdom');
+  assert.equal(blb.offers[0].landedPrice, 139.99);
+  assert.equal(blb.failedStores.length, 0);
+});
+
 
 
 

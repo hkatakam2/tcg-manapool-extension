@@ -23,13 +23,17 @@ import {
   DEFAULT_SHOPIFY_STORES,
   DEFAULT_EBAY_CONFIG,
   DEFAULT_SERPAPI_CONFIG,
+  DEFAULT_DIRECT_PORTALS,
   mergeStoreSettings,
   mergeEbaySettings,
   mergeSerpApiSettings,
+  mergeDirectPortalSettings,
   buildShopifySearchQuery,
   normalizeShopifySuggestItem,
   normalizeEbayItem,
   normalizeSerpApiShoppingItem,
+  normalizeCardKingdomSealedCatalog,
+  parseBigCommerceSearchHtml,
   sortAndAnnotateOffers,
   selectTopCheaperOffers,
 } from './lib/sourcing.js';
@@ -40,7 +44,10 @@ const MP_SUPABASE_ANON_KEY = 'sb_publishable_mwzveHhY-M-t19HCwYC1lw_pRUJyYZP';
 const MP_CACHE_KEY = 'mpSealedCatalog';
 const SOURCING_SETTINGS_KEY = 'sourcingSettings';
 const SERPAPI_CACHE_KEY = 'serpapiOfferCache';
+const CK_SEALED_URL = 'https://api.cardkingdom.com/api/sealed_pricelist';
+const CK_CACHE_KEY = 'ckSealedCatalog';
 const MP_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
+const CK_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
 const TCG_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DEPTH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const TCG_INVENTORY_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
@@ -830,6 +837,13 @@ let ebayTokenState = {
   expiresAt: 0,
 };
 
+let ckCatalogState = {
+  fetchedAt: 0,
+  meta: null,
+  data: [],
+};
+let inflightCkCatalogPromise = null;
+
 async function getSourcingSettings() {
   try {
     const stored = await chrome.storage.local.get(SOURCING_SETTINGS_KEY);
@@ -838,12 +852,14 @@ async function getSourcingSettings() {
       stores: mergeStoreSettings(savedObj?.stores),
       ebay: mergeEbaySettings(savedObj?.ebay),
       serpapi: mergeSerpApiSettings(savedObj?.serpapi),
+      direct: mergeDirectPortalSettings(savedObj?.direct),
     };
   } catch {
     return {
       stores: mergeStoreSettings(DEFAULT_SHOPIFY_STORES),
       ebay: mergeEbaySettings(DEFAULT_EBAY_CONFIG),
       serpapi: mergeSerpApiSettings(DEFAULT_SERPAPI_CONFIG),
+      direct: mergeDirectPortalSettings(DEFAULT_DIRECT_PORTALS),
     };
   }
 }
@@ -852,16 +868,19 @@ async function saveSourcingSettings(payload) {
   let nextStores;
   let nextEbay;
   let nextSerpApi;
+  let nextDirect;
 
   const existing = await getSourcingSettings();
   if (Array.isArray(payload)) {
     nextStores = mergeStoreSettings(payload);
     nextEbay = existing.ebay;
     nextSerpApi = existing.serpapi;
+    nextDirect = existing.direct;
   } else {
     nextStores = mergeStoreSettings(payload?.stores ?? existing.stores);
     nextEbay = mergeEbaySettings(payload?.ebay ?? existing.ebay);
     nextSerpApi = mergeSerpApiSettings(payload?.serpapi ?? existing.serpapi);
+    nextDirect = mergeDirectPortalSettings(payload?.direct ?? existing.direct);
   }
 
   await chrome.storage.local.set({
@@ -869,6 +888,7 @@ async function saveSourcingSettings(payload) {
       stores: nextStores,
       ebay: nextEbay,
       serpapi: nextSerpApi,
+      direct: nextDirect,
     },
     [SERPAPI_CACHE_KEY]: {},
   });
@@ -876,7 +896,7 @@ async function saveSourcingSettings(payload) {
     ebayTokenState = { clientId: null, accessToken: null, expiresAt: 0 };
   }
   sourcingCache.clear();
-  return { stores: nextStores, ebay: nextEbay, serpapi: nextSerpApi };
+  return { stores: nextStores, ebay: nextEbay, serpapi: nextSerpApi, direct: nextDirect };
 }
 
 async function getEbayAccessToken(ebayConfig) {
@@ -1112,6 +1132,119 @@ async function fetchSerpApiOffers(serpConfig, productName) {
   }
 }
 
+async function ensureCardKingdomCatalog(forceRefresh = false) {
+  if (ckCatalogState.data.length === 0) {
+    try {
+      const stored = await chrome.storage.local.get(CK_CACHE_KEY);
+      const cached = stored?.[CK_CACHE_KEY];
+      if (cached && Array.isArray(cached.data) && cached.data.length > 0) {
+        ckCatalogState = {
+          fetchedAt: cached.fetchedAt || 0,
+          meta: cached.meta || null,
+          data: cached.data,
+        };
+      }
+    } catch {
+      // Ignore storage read error
+    }
+  }
+
+  const isFresh =
+    ckCatalogState.data.length > 0 &&
+    Date.now() - ckCatalogState.fetchedAt < CK_CACHE_TTL_MS;
+
+  if (isFresh && !forceRefresh) {
+    return ckCatalogState;
+  }
+
+  if (inflightCkCatalogPromise) {
+    return inflightCkCatalogPromise;
+  }
+
+  inflightCkCatalogPromise = (async () => {
+    try {
+      const signal =
+        typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+          ? AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS)
+          : undefined;
+      const res = await fetchWithTimeout(CK_SEALED_URL, {
+        headers: { Accept: 'application/json' },
+        ...(signal ? { signal } : {}),
+      });
+      if (!res.ok) {
+        return ckCatalogState;
+      }
+      const payload = await res.json();
+      const data = Array.isArray(payload?.data) ? payload.data : [];
+      if (data.length > 0) {
+        const fetchedAt = Date.now();
+        ckCatalogState = {
+          fetchedAt,
+          meta: payload?.meta || null,
+          data,
+        };
+        await chrome.storage.local.set({ [CK_CACHE_KEY]: ckCatalogState });
+      }
+      return ckCatalogState;
+    } catch {
+      return ckCatalogState;
+    } finally {
+      inflightCkCatalogPromise = null;
+    }
+  })();
+
+  return inflightCkCatalogPromise;
+}
+
+async function fetchCardKingdomOffers(portalConfig, productName, forceRefresh = false) {
+  if (!portalConfig?.enabled) {
+    return { offers: [], error: null, checked: false };
+  }
+  try {
+    const catalog = await ensureCardKingdomCatalog(forceRefresh);
+    const offers = normalizeCardKingdomSealedCatalog(catalog, productName, portalConfig);
+    return { offers, error: null, checked: true };
+  } catch {
+    return { offers: [], error: null, checked: true };
+  }
+}
+
+async function fetchForgeAndFireOffers(portalConfig, productName) {
+  if (!portalConfig?.enabled) {
+    return { offers: [], error: null, checked: false };
+  }
+  const query = buildShopifySearchQuery(productName);
+  if (!query) {
+    return { offers: [], error: null, checked: false };
+  }
+  const url = `https://forgeandfiregaming.com/search.php?search_query=${encodeURIComponent(query)}`;
+  try {
+    const signal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS)
+        : undefined;
+    const res = await fetchWithTimeout(url, {
+      credentials: 'include',
+      headers: { Accept: 'text/html,application/xhtml+xml' },
+      ...(signal ? { signal } : {}),
+    });
+    if (!res.ok) {
+      return { offers: [], error: null, checked: true };
+    }
+    const html = await res.text();
+    const offers = parseBigCommerceSearchHtml(
+      html,
+      'https://forgeandfiregaming.com',
+      productName,
+      portalConfig
+    );
+    return { offers, error: null, checked: true };
+  } catch {
+    // Degrade silently on network/Cloudflare errors
+    return { offers: [], error: null, checked: true };
+  }
+}
+
 async function getSourcingOffers({
   productName,
   referenceLow = null,
@@ -1135,7 +1268,7 @@ async function getSourcingOffers({
     };
   }
 
-  const { stores, ebay, serpapi } = await getSourcingSettings();
+  const { stores, ebay, serpapi, direct } = await getSourcingSettings();
   const enabledStores = stores.filter((s) => s.enabled !== false);
   const storeSig = enabledStores
     .map((s) => `${s.domain}:${s.freeShipThreshold}:${s.flatShipping}:${s.currency}`)
@@ -1145,14 +1278,19 @@ async function getSourcingOffers({
   const ebaySig = ebayReady
     ? `ebay:1:${ebay.minFeedbackPct}:${ebay.minFeedbackScore}:${ebay.requireTopRated}:${(ebay.pastSellers || []).join(';')}`
     : 'ebay:0';
-  const cacheKey = `${cleanName.toLowerCase()}|${storeSig}|${ebaySig}`;
+  const directCk = direct?.cardKingdom || DEFAULT_DIRECT_PORTALS.cardKingdom;
+  const directFf = direct?.forgeAndFire || DEFAULT_DIRECT_PORTALS.forgeAndFire;
+  const directSig = `ck:${directCk.enabled ? 1 : 0}:${directCk.freeShipThreshold}:${directCk.flatShipping}|ff:${directFf.enabled ? 1 : 0}:${directFf.freeShipThreshold}:${directFf.flatShipping}`;
+  const cacheKey = `${cleanName.toLowerCase()}|${storeSig}|${ebaySig}|${directSig}`;
 
   let rawResult = forceRefresh ? undefined : sourcingCache.get(cacheKey);
   if (!rawResult) {
     rawResult = await dedupeInflight(inflightRequests.sourcing, cacheKey, async () => {
-      const [shopifySettled, ebayRes] = await Promise.all([
+      const [shopifySettled, ebayRes, ckRes, ffRes] = await Promise.all([
         Promise.allSettled(enabledStores.map((store) => fetchShopifyStoreOffers(store, cleanName))),
         fetchEbayOffers(ebay, cleanName),
+        fetchCardKingdomOffers(directCk, cleanName, forceRefresh),
+        fetchForgeAndFireOffers(directFf, cleanName),
       ]);
 
       const collected = [];
@@ -1180,9 +1318,18 @@ async function getSourcingOffers({
         }
       }
 
+      if (ckRes?.checked && Array.isArray(ckRes.offers)) {
+        collected.push(...ckRes.offers);
+      }
+
+      if (ffRes?.checked && Array.isArray(ffRes.offers)) {
+        collected.push(...ffRes.offers);
+      }
+
+      const directCount = (directCk.enabled ? 1 : 0) + (directFf.enabled ? 1 : 0);
       const result = {
         offers: collected,
-        checkedCount: enabledStores.length,
+        checkedCount: enabledStores.length + directCount,
         ebayChecked: Boolean(ebayRes?.checked),
         failedStores,
         fetchedAt: Date.now(),
@@ -1295,18 +1442,22 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
 
     if (message.type === 'GET_SOURCING_SETTINGS') {
       getSourcingSettings()
-        .then(({ stores, ebay, serpapi }) => sendResponse({ ok: true, stores, ebay, serpapi }))
+        .then(({ stores, ebay, serpapi, direct }) =>
+          sendResponse({ ok: true, stores, ebay, serpapi, direct })
+        )
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
       return true;
     }
 
     if (message.type === 'SAVE_SOURCING_SETTINGS') {
       const payload =
-        message.ebay !== undefined || message.serpapi !== undefined
-          ? { stores: message.stores, ebay: message.ebay, serpapi: message.serpapi }
+        message.ebay !== undefined || message.serpapi !== undefined || message.direct !== undefined
+          ? { stores: message.stores, ebay: message.ebay, serpapi: message.serpapi, direct: message.direct }
           : message.stores;
       saveSourcingSettings(payload)
-        .then(({ stores, ebay, serpapi }) => sendResponse({ ok: true, stores, ebay, serpapi }))
+        .then(({ stores, ebay, serpapi, direct }) =>
+          sendResponse({ ok: true, stores, ebay, serpapi, direct })
+        )
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
       return true;
     }
@@ -1353,6 +1504,12 @@ function resetCachesForTesting() {
     bySlug: new Map(),
   };
   inflightCatalogPromise = null;
+  ckCatalogState = {
+    fetchedAt: 0,
+    meta: null,
+    data: [],
+  };
+  inflightCkCatalogPromise = null;
   tcgCache.clear();
   mpDepthCache.clear();
   mpSalesCache.clear();

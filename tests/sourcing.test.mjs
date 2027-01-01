@@ -23,6 +23,10 @@ import {
   parseSerpDeliveryCost,
   evaluateSerpMerchantTrust,
   normalizeSerpApiShoppingItem,
+  DEFAULT_DIRECT_PORTALS,
+  mergeDirectPortalSettings,
+  normalizeCardKingdomSealedCatalog,
+  parseBigCommerceSearchHtml,
 } from '../lib/sourcing.js';
 
 test('DEFAULT_SHOPIFY_STORES seeds all 15 confirmed 1st-party Shopify portals', () => {
@@ -455,4 +459,121 @@ test('evaluateSerpMerchantTrust and normalizeSerpApiShoppingItem enforce 1P-only
     null
   );
 });
+
+test('mergeDirectPortalSettings and normalizeCardKingdomSealedCatalog handle live sealed API', () => {
+  const defaults = mergeDirectPortalSettings(null);
+  assert.equal(defaults.cardKingdom.enabled, true);
+  assert.equal(defaults.cardKingdom.flatShipping, 9.99);
+  assert.equal(defaults.forgeAndFire.enabled, true);
+  assert.equal(defaults.forgeAndFire.flatShipping, 5.0);
+
+  const custom = mergeDirectPortalSettings({
+    cardKingdom: { enabled: false, flatShipping: 7.5 },
+  });
+  assert.equal(custom.cardKingdom.enabled, false);
+  assert.equal(custom.cardKingdom.flatShipping, 7.5);
+  assert.equal(custom.forgeAndFire.enabled, true);
+
+  const payload = {
+    meta: { base_url: 'https://www.cardkingdom.com/' },
+    data: [
+      {
+        id: 1,
+        url: 'mtg-sealed/foundations-play-booster-box',
+        name: 'Foundations Play Booster Box',
+        edition: 'Foundations',
+        price_retail: '124.99',
+        qty_retail: 6,
+      },
+      {
+        id: 2,
+        url: 'mtg-sealed/foundations-collector-booster-box',
+        name: 'Foundations Collector Booster Box',
+        edition: 'Foundations',
+        price_retail: '240.00',
+        qty_retail: 3,
+      },
+      {
+        id: 3,
+        url: 'mtg-sealed/foundations-play-booster-box-oos',
+        name: 'Foundations Play Booster Box',
+        edition: 'Foundations',
+        price_retail: '99.99',
+        qty_retail: 0, // out of stock -> skip
+      },
+    ],
+  };
+
+  const offers = normalizeCardKingdomSealedCatalog(payload, 'Foundations - Play Booster Box');
+  assert.equal(offers.length, 1);
+  assert.equal(offers[0].storeName, 'Card Kingdom');
+  assert.equal(offers[0].trustTier, 'verified_1p');
+  assert.equal(offers[0].trustBadge, '✓');
+  assert.equal(offers[0].itemPrice, 124.99);
+  assert.equal(offers[0].shippingPrice, 9.99);
+  assert.equal(offers[0].landedPrice, 134.98);
+  assert.equal(offers[0].url, 'https://www.cardkingdom.com/mtg-sealed/foundations-play-booster-box');
+});
+
+test('parseBigCommerceSearchHtml parses Forge & Fire cards, skips OOS, and degrades on Cloudflare', () => {
+  const cfHtml = '<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>challenges.cloudflare.com</body></html>';
+  assert.deepEqual(
+    parseBigCommerceSearchHtml(cfHtml, 'https://forgeandfiregaming.com', 'Foundations - Play Booster Box'),
+    []
+  );
+
+  const html = `
+    <ul class="productGrid">
+      <li>
+        <article class="card" data-name="Foundations Play Booster Display" data-product-price="124.99">
+          <h4 class="card-title"><a href="/magic-the-gathering/foundations-play-booster-display/">Foundations Play Booster Display</a></h4>
+          <span class="price price--withoutTax">$124.99</span>
+        </article>
+      </li>
+      <li>
+        <article class="card" data-name="Foundations Play Booster Box" data-product-price="110.00">
+          <h4 class="card-title"><a href="/magic/foundations-oos/">Foundations Play Booster Box</a></h4>
+          <span class="badge">Out of stock</span>
+        </article>
+      </li>
+      <li>
+        <article class="card" data-name="Foundations Collector Booster Box" data-product-price="239.99">
+          <h4 class="card-title"><a href="/magic/foundations-collector/">Foundations Collector Booster Box</a></h4>
+        </article>
+      </li>
+    </ul>
+  `;
+
+  const offers = parseBigCommerceSearchHtml(
+    html,
+    'https://forgeandfiregaming.com',
+    'Foundations - Play Booster Box',
+    DEFAULT_DIRECT_PORTALS.forgeAndFire
+  );
+  assert.equal(offers.length, 1);
+  assert.equal(offers[0].storeName, 'Forge & Fire');
+  assert.equal(offers[0].itemPrice, 124.99);
+  assert.equal(offers[0].shippingPrice, 5.0);
+  assert.equal(offers[0].landedPrice, 129.99);
+  assert.equal(offers[0].url, 'https://forgeandfiregaming.com/magic-the-gathering/foundations-play-booster-display/');
+});
+
+test('sortAndAnnotateOffers deduplicates direct and SerpApi entries for the same store keeping cheapest', () => {
+  const deduped = sortAndAnnotateOffers(
+    [
+      { source: 'serpapi', storeId: 'serp:cardkingdom', storeName: 'Card Kingdom', inStock: true, landedPrice: 139.99, url: 'https://ck.com/serp' },
+      { source: 'direct', storeId: 'direct:card-kingdom', storeName: 'Card Kingdom', inStock: true, landedPrice: 134.98, url: 'https://ck.com/direct' },
+      { source: 'direct', storeId: 'direct:forge-and-fire', storeName: 'Forge & Fire', inStock: true, landedPrice: 129.99, url: 'https://ff.com/1' },
+      { source: 'serpapi', storeId: 'serp:forgeandfire', storeName: 'Forge and Fire', inStock: true, landedPrice: 132.00, url: 'https://ff.com/2' },
+    ],
+    142.0
+  );
+
+  assert.equal(deduped.length, 2);
+  assert.equal(deduped[0].storeName, 'Forge & Fire');
+  assert.equal(deduped[0].landedPrice, 129.99);
+  assert.equal(deduped[1].storeName, 'Card Kingdom');
+  assert.equal(deduped[1].landedPrice, 134.98);
+});
+
 
