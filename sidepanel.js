@@ -6,6 +6,12 @@ import {
   calcManaPoolSealedTotal,
 } from './lib/depth.js';
 import { formatMarketDeltaCue } from './lib/inventory.js';
+import {
+  buildSparklineModel,
+  formatCompactRange,
+} from './lib/history.js';
+
+const HISTORY_WINDOW_KEYS = ['1M', '3M', '6M', '1Y'];
 
 const TEST_TCG_URL =
   'https://www.tcgplayer.com/product/238746/magic-adventures-in-the-forgotten-realms-adventures-in-the-forgotten-realms-collector-booster-pack?Language=English';
@@ -18,6 +24,11 @@ const state = {
   loading: false,
   error: null,
   requestSeq: 0,
+  historySeq: 0,
+  historyByWindow: {},
+  historyLoading: {},
+  selectedHistoryWindow: '1M',
+  historyExpanded: false,
 };
 
 const contentEl = document.getElementById('content');
@@ -73,14 +84,59 @@ async function getActiveTabUrl() {
   return tabs?.[0]?.url || '';
 }
 
+async function loadHistory(windowKey = '1M', forceRefresh = false) {
+  const c = state.comparison;
+  if (!c || c.status === 'unsupported_page' || c.status === 'not_sealed') return;
+
+  const tcgplayerId = c.tcgplayer?.productId ?? c.manapool?.tcgplayerId ?? null;
+  const sealedMtgjsonId = c.manapoolSealedId ?? c.manapoolDepth?.sealedMtgjsonId ?? null;
+  if (!tcgplayerId && !sealedMtgjsonId) return;
+
+  if (!forceRefresh && state.historyByWindow[windowKey]) {
+    return;
+  }
+
+  const seq = state.historySeq;
+  state.historyLoading[windowKey] = true;
+  updateHistoryUi();
+
+  try {
+    const response = await chrome.runtime.sendMessage({
+      type: 'GET_HISTORY',
+      tcgplayerId,
+      sealedMtgjsonId,
+      windowKey,
+      forceRefresh,
+    });
+
+    if (seq !== state.historySeq) return;
+    if (!response?.ok) return;
+
+    state.historyByWindow[windowKey] = response.result;
+  } catch {
+    if (seq !== state.historySeq) return;
+  } finally {
+    if (seq === state.historySeq) {
+      state.historyLoading[windowKey] = false;
+      updateHistoryUi();
+    }
+  }
+}
+
 async function loadForUrl(url, forceRefresh = false) {
   const seq = ++state.requestSeq;
+  state.historySeq += 1;
   state.currentUrl = url || '';
   state.loading = true;
   state.error = null;
+  state.historyByWindow = {};
+  state.historyLoading = {};
+  state.selectedHistoryWindow = '1M';
+  state.historyExpanded = false;
   if (forceRefresh) refreshBtn.classList.add('spinning');
   render();
 
+  let loadedComparison = null;
   try {
     const response = await chrome.runtime.sendMessage({
       type: 'GET_COMPARISON',
@@ -95,6 +151,7 @@ async function loadForUrl(url, forceRefresh = false) {
     }
 
     state.comparison = response.result;
+    loadedComparison = response.result;
   } catch (err) {
     if (seq !== state.requestSeq) return;
     state.error = err?.message || 'Unexpected error';
@@ -104,6 +161,15 @@ async function loadForUrl(url, forceRefresh = false) {
       refreshBtn.classList.remove('spinning');
       render();
     }
+  }
+
+  if (
+    seq === state.requestSeq &&
+    loadedComparison &&
+    loadedComparison.status !== 'unsupported_page' &&
+    loadedComparison.status !== 'not_sealed'
+  ) {
+    loadHistory('1M', forceRefresh);
   }
 }
 
@@ -474,7 +540,60 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
           <span>Qty <strong class="mono">${mpQtyText}</strong></span>
         </div>
       </div>
+      <div id="prices-trend-row" class="prices-trend-split">
+        ${renderPricesTrendInner()}
+      </div>
     </section>
+  `;
+}
+
+function formatTrendPct(changePct) {
+  if (typeof changePct !== 'number' || !Number.isFinite(changePct)) {
+    return { text: '—', cls: 'trend-flat' };
+  }
+  const sign = changePct > 0 ? '+' : '';
+  const rounded = Math.abs(changePct) >= 10 ? Math.round(changePct) : Number(changePct.toFixed(1));
+  const cls = changePct > 0 ? 'trend-up' : changePct < 0 ? 'trend-down' : 'trend-flat';
+  return { text: `${sign}${rounded}%`, cls };
+}
+
+function formatVelocity(stats, suffix = '/mo') {
+  if (!stats || typeof stats.totalUnitsSold !== 'number' || !Number.isFinite(stats.totalUnitsSold)) {
+    return '—';
+  }
+  const units = stats.totalUnitsSold;
+  return `${units}${stats.isTruncated ? '+' : ''}${suffix}`;
+}
+
+function renderTrendCell(stats, isLoading, label, extraClass = '') {
+  const cls = `prices-trend-col${extraClass ? ` ${extraClass}` : ''}`;
+  if (isLoading && !stats) {
+    return `<div class="${cls}"><span class="trend-label">30d</span><span class="trend-muted mono">…</span></div>`;
+  }
+  if (!stats) {
+    return `<div class="${cls}" title="No 30-day landed sales history for ${escapeHtml(label)}"><span class="trend-label">30d</span><span class="trend-muted mono">—</span></div>`;
+  }
+  const trend = formatTrendPct(stats.changePct);
+  const vel = formatVelocity(stats, '/mo');
+  const title = `30d ${label} (incl. ship): ${trend.text} trend · ${stats.totalUnitsSold}${stats.isTruncated ? '+' : ''} units sold`;
+  return `
+    <div class="${cls}" title="${escapeHtml(title)}">
+      <span class="trend-label">30d</span>
+      <span class="trend-values mono">
+        <strong class="${trend.cls}">${trend.text}</strong>
+        <span class="trend-sep">·</span>
+        <span class="trend-vel">${vel}</span>
+      </span>
+    </div>
+  `;
+}
+
+function renderPricesTrendInner() {
+  const h1m = state.historyByWindow['1M'] || null;
+  const isLoading = Boolean(state.historyLoading['1M']);
+  return `
+    ${renderTrendCell(h1m?.tcgplayer ?? null, isLoading, 'TCGplayer', 'col-divider')}
+    ${renderTrendCell(h1m?.manapool ?? null, isLoading, 'Mana Pool', '')}
   `;
 }
 
@@ -624,6 +743,176 @@ function renderMyInventoryCard(c) {
   `;
 }
 
+function renderHistorySparklineSvg(tcg, mp) {
+  const model = buildSparklineModel({ tcg, mp, width: 324, height: 52, padX: 4, padY: 6 });
+  if (!model.hasData) {
+    return `<div class="history-empty">No landed sales recorded in this timeframe.</div>`;
+  }
+
+  const maxLabel = formatCompactRange(model.maxPrice, model.maxPrice);
+  const minLabel = formatCompactRange(model.minPrice, model.minPrice);
+  const sameBounds = model.minPrice === model.maxPrice;
+
+  const tcgShape =
+    model.tcg.polyline
+      ? `<polyline class="spark-line spark-tcg" points="${model.tcg.polyline}" />`
+      : model.tcg.dot
+        ? `<circle class="spark-dot spark-tcg-dot" cx="${model.tcg.dot.cx}" cy="${model.tcg.dot.cy}" r="2.6" />`
+        : '';
+
+  const mpShape =
+    model.mp.polyline
+      ? `<polyline class="spark-line spark-mp" points="${model.mp.polyline}" />`
+      : model.mp.dot
+        ? `<circle class="spark-dot spark-mp-dot" cx="${model.mp.dot.cx}" cy="${model.mp.dot.cy}" r="2.6" />`
+        : '';
+
+  return `
+    <div class="history-chart-wrap">
+      <div class="history-axis-labels mono">
+        <span>${escapeHtml(maxLabel)}</span>
+        ${sameBounds ? '' : `<span>${escapeHtml(minLabel)}</span>`}
+      </div>
+      <svg class="history-sparkline" viewBox="0 0 ${model.width} ${model.height}" preserveAspectRatio="none" role="img" aria-label="Price history sparkline">
+        <line class="spark-grid" x1="0" y1="6" x2="${model.width}" y2="6" />
+        <line class="spark-grid" x1="0" y1="${model.height - 6}" x2="${model.width}" y2="${model.height - 6}" />
+        ${tcgShape}
+        ${mpShape}
+      </svg>
+    </div>
+  `;
+}
+
+function renderHistoryStatsCol(stats, extraClass = '') {
+  const cls = `history-stat-col${extraClass ? ` ${extraClass}` : ''}`;
+  if (!stats) {
+    return `
+      <div class="${cls}">
+        <div class="history-stat-row"><span>Change</span><span class="mono trend-flat">—</span></div>
+        <div class="history-stat-row"><span>Range</span><span class="mono trend-flat">—</span></div>
+        <div class="history-stat-row"><span>Sold</span><span class="mono trend-flat">—</span></div>
+      </div>
+    `;
+  }
+  const trend = formatTrendPct(stats.changePct);
+  const rangeText = formatCompactRange(stats.minPrice, stats.maxPrice);
+  const soldText = `${stats.totalUnitsSold}${stats.isTruncated ? '+' : ''}`;
+  return `
+    <div class="${cls}">
+      <div class="history-stat-row"><span>Change</span><strong class="mono ${trend.cls}">${trend.text}</strong></div>
+      <div class="history-stat-row"><span>Range</span><strong class="mono">${escapeHtml(rangeText)}</strong></div>
+      <div class="history-stat-row"><span>Sold</span><strong class="mono">${escapeHtml(soldText)}</strong></div>
+    </div>
+  `;
+}
+
+function renderHistoryBodyInner() {
+  const winKey = state.selectedHistoryWindow;
+  const data = state.historyByWindow[winKey] || null;
+  const isLoading = Boolean(state.historyLoading[winKey]);
+
+  const pillsHtml = HISTORY_WINDOW_KEYS.map((key) => {
+    const active = key === winKey;
+    return `<button type="button" class="history-pill${active ? ' active' : ''}" data-window="${key}" aria-pressed="${active}">${key}</button>`;
+  }).join('');
+
+  let bodyHtml;
+  if (isLoading && !data) {
+    bodyHtml = `
+      <div class="history-loading">
+        <div class="skeleton history-skeleton"></div>
+      </div>
+    `;
+  } else {
+    const tcg = data?.tcgplayer ?? null;
+    const mp = data?.manapool ?? null;
+    bodyHtml = `
+      ${renderHistorySparklineSvg(tcg, mp)}
+      <div class="history-stats-split">
+        ${renderHistoryStatsCol(tcg, 'col-divider')}
+        ${renderHistoryStatsCol(mp, '')}
+      </div>
+    `;
+  }
+
+  return `
+    <div class="history-controls">
+      <div class="history-pills" role="group" aria-label="Price history timeframe">
+        ${pillsHtml}
+      </div>
+      <div class="history-legend">
+        <span class="legend-item"><span class="legend-swatch swatch-tcg"></span>TCG</span>
+        <span class="legend-item"><span class="legend-swatch swatch-mp"></span>MP</span>
+      </div>
+    </div>
+    ${bodyHtml}
+    <div class="depth-note">Both incl. ship (TCG w/ ship · MP US sealed shipping)</div>
+  `;
+}
+
+function renderHistoryCard() {
+  const pillText = state.historyExpanded ? state.selectedHistoryWindow : '1M–1Y';
+  return `
+    <details id="history-card" class="card depth-card history-card"${state.historyExpanded ? ' open' : ''}>
+      <summary class="depth-summary">
+        <span class="section-title">Price History</span>
+        <span id="history-summary-pill" class="pill pill-muted mono">${pillText}</span>
+      </summary>
+      <div id="history-card-body">
+        ${renderHistoryBodyInner()}
+      </div>
+    </details>
+  `;
+}
+
+function wireHistoryEvents() {
+  const detailsEl = document.getElementById('history-card');
+  if (detailsEl && !detailsEl.dataset.bound) {
+    detailsEl.dataset.bound = '1';
+    detailsEl.addEventListener('toggle', () => {
+      state.historyExpanded = detailsEl.open;
+      const pill = document.getElementById('history-summary-pill');
+      if (pill) {
+        pill.textContent = state.historyExpanded ? state.selectedHistoryWindow : '1M–1Y';
+      }
+      if (detailsEl.open && !state.historyByWindow[state.selectedHistoryWindow]) {
+        loadHistory(state.selectedHistoryWindow, false);
+      }
+    });
+  }
+
+  const bodyEl = document.getElementById('history-card-body');
+  if (bodyEl && !bodyEl.dataset.bound) {
+    bodyEl.dataset.bound = '1';
+    bodyEl.addEventListener('click', (event) => {
+      const btn = event.target.closest('.history-pill');
+      if (!btn) return;
+      const winKey = btn.dataset.window;
+      if (!HISTORY_WINDOW_KEYS.includes(winKey)) return;
+      state.selectedHistoryWindow = winKey;
+      updateHistoryUi();
+      if (!state.historyByWindow[winKey]) {
+        loadHistory(winKey, false);
+      }
+    });
+  }
+}
+
+function updateHistoryUi() {
+  const trendRow = document.getElementById('prices-trend-row');
+  if (trendRow) {
+    trendRow.innerHTML = renderPricesTrendInner();
+  }
+  const pill = document.getElementById('history-summary-pill');
+  if (pill) {
+    pill.textContent = state.historyExpanded ? state.selectedHistoryWindow : '1M–1Y';
+  }
+  const bodyEl = document.getElementById('history-card-body');
+  if (bodyEl) {
+    bodyEl.innerHTML = renderHistoryBodyInner();
+  }
+}
+
 function renderComparison(c) {
   const tcg = c.tcgplayer;
   const mp = c.manapool;
@@ -681,6 +970,7 @@ function renderComparison(c) {
     ${renderMyInventoryCard(c)}
     ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales)}
     ${renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth)}
+    ${renderHistoryCard()}
   `;
 }
 
@@ -713,6 +1003,7 @@ function render() {
   }
 
   contentEl.innerHTML = renderComparison(c);
+  wireHistoryEvents();
 }
 
 // Event wiring

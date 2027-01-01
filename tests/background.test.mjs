@@ -5,6 +5,7 @@ import {
   rebuildIndexes,
   ensureManaPoolCatalog,
   fetchTcgplayerDepth,
+  getPriceHistory,
   getComparison,
   resetCachesForTesting,
 } from '../background.js';
@@ -391,4 +392,103 @@ test('getComparison populates sellerInventory for both TCGplayer and Mana Pool',
   assert.equal(result.sellerInventory.manapool.status, 'listed');
   assert.equal(result.sellerInventory.manapool.quantity, 4);
   assert.equal(result.sellerInventory.manapool.landedPrice, 19.99);
+  assert.equal(result.manapoolSealedId, '4278c6c0-f7ca-5c8b-abfc-5a4537315a22');
+});
+
+test('getPriceHistory fetches in parallel, caches 1M, reuses 1Y MP rows for 3M/6M, and degrades gracefully', async () => {
+  resetCachesForTesting();
+
+  const calls = [];
+  const now = Date.now();
+  const iso = (daysAgo) => new Date(now - daysAgo * 86_400_000).toISOString();
+
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes('infinite-api.tcgplayer.com/price/history/238746/detailed')) {
+      const isAnnual = u.includes('range=annual');
+      if (isAnnual) {
+        return makeJsonResponse({}, { status: 500 });
+      }
+      return makeJsonResponse({
+        result: [
+          {
+            language: 'English',
+            condition: 'Unopened',
+            totalQuantitySold: '10',
+            buckets: [
+              {
+                bucketStartDate: iso(20).slice(0, 10),
+                quantitySold: '5',
+                lowSalePriceWithShipping: '40.00',
+                highSalePriceWithShipping: '42.00',
+              },
+              {
+                bucketStartDate: iso(2).slice(0, 10),
+                quantitySold: '5',
+                lowSalePriceWithShipping: '44.00',
+                highSalePriceWithShipping: '46.00',
+              },
+            ],
+          },
+        ],
+      });
+    }
+    if (u.includes('recent_sales_sealed')) {
+      return makeJsonResponse([
+        { created_at: iso(2), price: 4000, quantity: 1, language_id: 'EN' },
+        { created_at: iso(15), price: 3800, quantity: 1, language_id: 'EN' },
+        { created_at: iso(60), price: 3500, quantity: 1, language_id: 'EN' },
+        { created_at: iso(120), price: 3200, quantity: 1, language_id: 'EN' },
+      ]);
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  // 1M fetch hits both APIs once
+  const h1 = await getPriceHistory({
+    tcgplayerId: 238746,
+    sealedMtgjsonId: 'mp-id-1',
+    windowKey: '1M',
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(h1.tcgplayer.totalUnitsSold, 10);
+  assert.equal(h1.manapool.totalUnitsSold, 2);
+
+  // Repeat 1M hits cache (0 new fetches)
+  const h1Cached = await getPriceHistory({
+    tcgplayerId: 238746,
+    sealedMtgjsonId: 'mp-id-1',
+    windowKey: '1M',
+  });
+  assert.equal(calls.length, 2);
+  assert.equal(h1Cached.tcgplayer.totalUnitsSold, 10);
+
+  // 3M fetches TCG quarter + MP 1Y
+  const h3 = await getPriceHistory({
+    tcgplayerId: 238746,
+    sealedMtgjsonId: 'mp-id-1',
+    windowKey: '3M',
+  });
+  assert.equal(calls.length, 4);
+  assert.equal(h3.manapool.totalUnitsSold, 3);
+
+  // 6M reuses cached MP 1Y rows (only 1 new fetch for TCG semi-annual)
+  const h6 = await getPriceHistory({
+    tcgplayerId: 238746,
+    sealedMtgjsonId: 'mp-id-1',
+    windowKey: '6M',
+  });
+  assert.equal(calls.length, 5);
+  assert.equal(h6.manapool.totalUnitsSold, 4);
+
+  // 1Y: TCG returns 500 -> graceful null, MP still succeeds from cache
+  const h1y = await getPriceHistory({
+    tcgplayerId: 238746,
+    sealedMtgjsonId: 'mp-id-1',
+    windowKey: '1Y',
+  });
+  assert.equal(calls.length, 6);
+  assert.equal(h1y.tcgplayer, null);
+  assert.equal(h1y.manapool.totalUnitsSold, 4);
 });
