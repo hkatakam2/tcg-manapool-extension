@@ -7,6 +7,8 @@ import {
   fetchTcgplayerDepth,
   getPriceHistory,
   getComparison,
+  getSourcingOffers,
+  saveSourcingSettings,
   resetCachesForTesting,
 } from '../background.js';
 
@@ -492,3 +494,132 @@ test('getPriceHistory fetches in parallel, caches 1M, reuses 1Y MP rows for 3M/6
   assert.equal(h1y.tcgplayer, null);
   assert.equal(h1y.manapool.totalUnitsSold, 4);
 });
+
+test('getSourcingOffers fetches enabled Shopify stores in parallel, tolerates failures, caches, and invalidates on save', async () => {
+  resetCachesForTesting();
+  const mockChrome = createMockChromeStorage();
+  globalThis.chrome = { storage: mockChrome.storage };
+
+  await saveSourcingSettings([
+    {
+      id: 'kollect-korner',
+      name: 'Kollect Korner',
+      domain: 'kollectkorner.com',
+      enabled: true,
+      freeShipThreshold: 75,
+      flatShipping: 9.99,
+      currency: 'USD',
+    },
+    {
+      id: 'boardtopia',
+      name: 'Boardtopia',
+      domain: 'boardtopiagames.com',
+      enabled: true,
+      freeShipThreshold: 150,
+      flatShipping: 9.99,
+      currency: 'USD',
+    },
+    {
+      id: 'unplugged-gaming',
+      name: 'Unplugged Gaming',
+      domain: 'unpluggedgamestore.com',
+      enabled: true,
+      freeShipThreshold: 150,
+      flatShipping: 9.99,
+      currency: 'USD',
+    },
+  ]);
+
+  let fetchCount = 0;
+  globalThis.fetch = async (url) => {
+    fetchCount += 1;
+    const u = String(url);
+    if (u.includes('kollectkorner.com')) {
+      return makeJsonResponse({
+        resources: {
+          results: {
+            products: [
+              {
+                title: 'MTG Foundations Play Booster Display',
+                price: '124.99',
+                available: true,
+                url: '/products/foundations-play-box',
+              },
+              {
+                title: 'MTG Foundations Collector Booster Box',
+                price: '249.99',
+                available: true,
+                url: '/products/foundations-collector-box',
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (u.includes('boardtopiagames.com')) {
+      return makeJsonResponse({
+        resources: {
+          results: {
+            products: [
+              {
+                title: 'Foundations Play Booster Box',
+                price: '139.99',
+                available: true,
+                url: '/products/fdn-play',
+              },
+            ],
+          },
+        },
+      });
+    }
+    if (u.includes('unpluggedgamestore.com')) {
+      return makeJsonResponse({}, { status: 503 });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  const first = await getSourcingOffers({
+    productName: 'Foundations - Play Booster Box',
+    referenceLow: 142.0,
+  });
+  assert.equal(fetchCount, 3);
+  assert.equal(first.checkedCount, 3);
+  assert.deepEqual(first.failedStores, ['Unplugged Gaming']);
+  assert.equal(first.offers.length, 2);
+  assert.equal(first.offers[0].storeId, 'kollect-korner');
+  assert.equal(first.offers[0].landedPrice, 124.99);
+  assert.equal(first.offers[0].deltaVsMarket, -17.01);
+  assert.equal(first.offers[1].storeId, 'boardtopia');
+  assert.equal(first.offers[1].landedPrice, 149.98); // 139.99 + 9.99 ship
+  assert.equal(first.offers[1].deltaVsMarket, 7.98);
+  assert.equal(first.quickLinks.length, 7);
+
+  // Second call uses cache (0 new fetches)
+  const cached = await getSourcingOffers({
+    productName: 'Foundations - Play Booster Box',
+    referenceLow: 140.0,
+  });
+  assert.equal(fetchCount, 3);
+  assert.equal(cached.offers[0].deltaVsMarket, -15.01);
+
+  // Saving settings clears cache
+  await saveSourcingSettings([
+    {
+      id: 'kollect-korner',
+      name: 'Kollect Korner',
+      domain: 'kollectkorner.com',
+      enabled: true,
+      freeShipThreshold: 75,
+      flatShipping: 9.99,
+      currency: 'USD',
+    },
+  ]);
+  const afterSave = await getSourcingOffers({
+    productName: 'Foundations - Play Booster Box',
+    referenceLow: 142.0,
+  });
+  assert.equal(fetchCount, 4);
+  assert.equal(afterSave.checkedCount, 1);
+  assert.equal(afterSave.offers.length, 1);
+});
+

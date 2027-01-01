@@ -19,17 +19,28 @@ import {
   normalizeTcgplayerPriceHistory,
   normalizeManaPoolPriceHistory,
 } from './lib/history.js';
+import {
+  DEFAULT_SHOPIFY_STORES,
+  mergeStoreSettings,
+  buildShopifySearchQuery,
+  buildQuickCheckLinks,
+  normalizeShopifySuggestItem,
+  sortAndAnnotateOffers,
+} from './lib/sourcing.js';
 
 const MP_SEALED_URL = 'https://manapool.com/api/v1/prices/sealed';
 const MP_SUPABASE_URL = 'https://sb-api.manapool.com';
 const MP_SUPABASE_ANON_KEY = 'sb_publishable_mwzveHhY-M-t19HCwYC1lw_pRUJyYZP';
 const MP_CACHE_KEY = 'mpSealedCatalog';
+const SOURCING_SETTINGS_KEY = 'sourcingSettings';
 const MP_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const TCG_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const DEPTH_CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const TCG_INVENTORY_CACHE_TTL_MS = 2 * 60 * 1000; // 2 minutes
 const HISTORY_CACHE_TTL_MS = 15 * 60 * 1000; // 15 minutes
+const SOURCING_CACHE_TTL_MS = 10 * 60 * 1000; // 10 minutes
 const FETCH_TIMEOUT_MS = 10_000; // 10 seconds
+const SHOPIFY_FETCH_TIMEOUT_MS = 6_000; // 6 seconds
 const DEFAULT_CACHE_MAX_ENTRIES = 100;
 
 class TtlCache {
@@ -114,6 +125,7 @@ const tcgSalesCache = new TtlCache(DEPTH_CACHE_TTL_MS); // productId -> normaliz
 const tcgInventoryCache = new TtlCache(TCG_INVENTORY_CACHE_TTL_MS); // productId -> seller inventory state
 const tcgHistoryCache = new TtlCache(HISTORY_CACHE_TTL_MS); // `${productId}:${windowKey}` -> normalized history
 const mpRawHistoryCache = new TtlCache(HISTORY_CACHE_TTL_MS); // `${sealedMtgjsonId}:1M|1Y` -> { rows, isTruncated }
+const sourcingCache = new TtlCache(SOURCING_CACHE_TTL_MS); // `${normName}|${storeSig}` -> raw sourcing result
 
 const inflightRequests = {
   tcgDetails: new Map(),
@@ -124,6 +136,7 @@ const inflightRequests = {
   mpDepth: new Map(),
   mpSales: new Map(),
   mpHistory: new Map(),
+  sourcing: new Map(),
 };
 
 function configureSidePanel() {
@@ -801,6 +814,144 @@ async function getComparison(url, forceRefresh = false) {
   };
 }
 
+async function getSourcingSettings() {
+  try {
+    const stored = await chrome.storage.local.get(SOURCING_SETTINGS_KEY);
+    const saved = stored?.[SOURCING_SETTINGS_KEY]?.stores;
+    return mergeStoreSettings(saved);
+  } catch {
+    return mergeStoreSettings(DEFAULT_SHOPIFY_STORES);
+  }
+}
+
+async function saveSourcingSettings(stores) {
+  const normalized = mergeStoreSettings(stores);
+  await chrome.storage.local.set({
+    [SOURCING_SETTINGS_KEY]: { stores: normalized },
+  });
+  sourcingCache.clear();
+  return normalized;
+}
+
+async function fetchShopifyStoreOffers(store, productName) {
+  const query = buildShopifySearchQuery(productName);
+  if (!query) {
+    return { offers: [], error: null };
+  }
+
+  const url =
+    `https://${store.domain}/search/suggest.json` +
+    `?q=${encodeURIComponent(query)}` +
+    `&resources[type]=product&resources[limit]=8&resources[options][unavailable_products]=hide`;
+
+  const signal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS)
+      : undefined;
+
+  try {
+    const res = await fetchWithTimeout(url, {
+      headers: { Accept: 'application/json' },
+      ...(signal ? { signal } : {}),
+    });
+
+    if (!res.ok) {
+      return { offers: [], error: `HTTP ${res.status}` };
+    }
+
+    const payload = await res.json();
+    const products = payload?.resources?.results?.products;
+    if (!Array.isArray(products)) {
+      return { offers: [], error: null };
+    }
+
+    const offers = [];
+    for (const item of products) {
+      const normalized = normalizeShopifySuggestItem(item, store, productName);
+      if (normalized) offers.push(normalized);
+    }
+
+    return { offers, error: null };
+  } catch (err) {
+    return { offers: [], error: err?.message || 'Request failed' };
+  }
+}
+
+async function getSourcingOffers({
+  productName,
+  referenceLow = null,
+  forceRefresh = false,
+} = {}) {
+  const cleanName = typeof productName === 'string' ? productName.trim() : '';
+  const quickLinks = buildQuickCheckLinks(cleanName);
+  if (!cleanName) {
+    return {
+      productName: '',
+      referenceLow: null,
+      offers: [],
+      checkedCount: 0,
+      failedStores: [],
+      quickLinks,
+      fetchedAt: Date.now(),
+    };
+  }
+
+  const stores = await getSourcingSettings();
+  const enabledStores = stores.filter((s) => s.enabled !== false);
+  const storeSig = enabledStores
+    .map((s) => `${s.domain}:${s.freeShipThreshold}:${s.flatShipping}:${s.currency}`)
+    .sort()
+    .join(',');
+  const cacheKey = `${cleanName.toLowerCase()}|${storeSig}`;
+
+  let rawResult = forceRefresh ? undefined : sourcingCache.get(cacheKey);
+  if (!rawResult) {
+    rawResult = await dedupeInflight(inflightRequests.sourcing, cacheKey, async () => {
+      const settled = await Promise.allSettled(
+        enabledStores.map((store) => fetchShopifyStoreOffers(store, cleanName))
+      );
+
+      const collected = [];
+      const failedStores = [];
+      settled.forEach((entry, idx) => {
+        const store = enabledStores[idx];
+        if (entry.status === 'fulfilled') {
+          if (Array.isArray(entry.value?.offers)) {
+            collected.push(...entry.value.offers);
+          }
+          if (entry.value?.error) {
+            failedStores.push(store.name);
+          }
+        } else {
+          failedStores.push(store.name);
+        }
+      });
+
+      const result = {
+        offers: collected,
+        checkedCount: enabledStores.length,
+        failedStores,
+        fetchedAt: Date.now(),
+      };
+      sourcingCache.set(cacheKey, result);
+      return result;
+    });
+  }
+
+  return {
+    productName: cleanName,
+    referenceLow:
+      Number.isFinite(Number(referenceLow)) && Number(referenceLow) > 0
+        ? Number(referenceLow)
+        : null,
+    offers: sortAndAnnotateOffers(rawResult.offers, referenceLow),
+    checkedCount: rawResult.checkedCount,
+    failedStores: rawResult.failedStores,
+    quickLinks,
+    fetchedAt: rawResult.fetchedAt,
+  };
+}
+
 if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message) return false;
@@ -820,6 +971,31 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
         forceRefresh: Boolean(message.forceRefresh),
       })
         .then((result) => sendResponse({ ok: true, result }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
+      return true;
+    }
+
+    if (message.type === 'GET_SOURCING') {
+      getSourcingOffers({
+        productName: message.productName || '',
+        referenceLow: message.referenceLow ?? null,
+        forceRefresh: Boolean(message.forceRefresh),
+      })
+        .then((result) => sendResponse({ ok: true, result }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
+      return true;
+    }
+
+    if (message.type === 'GET_SOURCING_SETTINGS') {
+      getSourcingSettings()
+        .then((stores) => sendResponse({ ok: true, stores }))
+        .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
+      return true;
+    }
+
+    if (message.type === 'SAVE_SOURCING_SETTINGS') {
+      saveSourcingSettings(message.stores)
+        .then((stores) => sendResponse({ ok: true, stores }))
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
       return true;
     }
@@ -874,6 +1050,7 @@ function resetCachesForTesting() {
   tcgInventoryCache.clear();
   tcgHistoryCache.clear();
   mpRawHistoryCache.clear();
+  sourcingCache.clear();
   inflightRequests.tcgDetails.clear();
   inflightRequests.tcgListings.clear();
   inflightRequests.tcgSales.clear();
@@ -882,6 +1059,7 @@ function resetCachesForTesting() {
   inflightRequests.mpDepth.clear();
   inflightRequests.mpSales.clear();
   inflightRequests.mpHistory.clear();
+  inflightRequests.sourcing.clear();
 }
 
 export {
@@ -891,5 +1069,8 @@ export {
   fetchTcgplayerDepth,
   getPriceHistory,
   getComparison,
+  getSourcingOffers,
+  getSourcingSettings,
+  saveSourcingSettings,
   resetCachesForTesting,
 };
