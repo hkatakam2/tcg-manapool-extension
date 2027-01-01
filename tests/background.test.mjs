@@ -622,3 +622,125 @@ test('getSourcingOffers fetches enabled Shopify stores in parallel, tolerates fa
   assert.equal(afterSave.offers.length, 1);
 });
 
+test('getSourcingOffers mints/caches eBay OAuth token, drops untrusted sellers, and merges top 2 cheaper', async () => {
+  resetCachesForTesting();
+  const mockChrome = createMockChromeStorage();
+  globalThis.chrome = { storage: mockChrome.storage };
+
+  await saveSourcingSettings({
+    stores: [
+      {
+        id: 'zulus-games',
+        name: 'Zulus Games',
+        domain: 'zulusgames.com',
+        enabled: true,
+        freeShipThreshold: 150,
+        flatShipping: 9.99,
+        currency: 'USD',
+      },
+    ],
+    ebay: {
+      enabled: true,
+      clientId: 'test-client-id',
+      clientSecret: 'test-client-secret',
+      pastSellers: ['Amazing Plush'],
+      minFeedbackPct: 99.5,
+      minFeedbackScore: 1000,
+      requireTopRated: true,
+    },
+  });
+
+  let oauthCalls = 0;
+  let browseCalls = 0;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    if (u.includes('api.ebay.com/identity/v1/oauth2/token')) {
+      oauthCalls += 1;
+      return makeJsonResponse({ access_token: 'tok-123', expires_in: 7200 });
+    }
+    if (u.includes('api.ebay.com/buy/browse/v1/item_summary/search')) {
+      browseCalls += 1;
+      return makeJsonResponse({
+        itemSummaries: [
+          {
+            // Sketchy cheap seller -> must be silently dropped
+            title: 'MTG Foundations Play Booster Box',
+            buyingOptions: ['FIXED_PRICE'],
+            itemLocation: { country: 'US' },
+            price: { value: '75.00', currency: 'USD' },
+            shippingOptions: [{ shippingCostType: 'FREE' }],
+            seller: { username: 'scammer99', feedbackPercentage: '88.0', feedbackScore: 5 },
+            topRatedBuyingExperience: false,
+            itemWebUrl: 'https://www.ebay.com/itm/bad',
+          },
+          {
+            // Past trusted seller -> kept with star badge
+            title: 'MTG Foundations Play Booster Display Box',
+            buyingOptions: ['FIXED_PRICE'],
+            itemLocation: { country: 'US' },
+            price: { value: '131.50', currency: 'USD' },
+            shippingOptions: [{ shippingCostType: 'FREE' }],
+            seller: { username: 'Amazing Plush', feedbackPercentage: '99.1', feedbackScore: 300 },
+            topRatedBuyingExperience: false,
+            itemWebUrl: 'https://www.ebay.com/itm/good-past',
+          },
+          {
+            // Verified Top-Rated seller -> kept but pricier than top 2
+            title: 'MTG Foundations Play Booster Box',
+            buyingOptions: ['FIXED_PRICE'],
+            itemLocation: { country: 'US' },
+            price: { value: '138.00', currency: 'USD' },
+            shippingOptions: [{ shippingCostType: 'FREE' }],
+            seller: { username: 'flipsidegaming', feedbackPercentage: '99.9', feedbackScore: 50000 },
+            topRatedBuyingExperience: true,
+            itemWebUrl: 'https://www.ebay.com/itm/good-trp',
+          },
+        ],
+      });
+    }
+    if (u.includes('zulusgames.com')) {
+      return makeJsonResponse({
+        resources: {
+          results: {
+            products: [
+              {
+                title: 'MTG Foundations Play Booster Display',
+                price: '124.99',
+                available: true,
+                url: '/products/foundations-play',
+              },
+            ],
+          },
+        },
+      });
+    }
+    throw new Error(`Unexpected URL: ${u}`);
+  };
+
+  const res1 = await getSourcingOffers({
+    productName: 'Foundations - Play Booster Box',
+    referenceLow: 142.0,
+  });
+  assert.equal(oauthCalls, 1);
+  assert.equal(browseCalls, 1);
+  assert.equal(res1.ebayChecked, true);
+  assert.equal(res1.totalMatches, 3); // scammer dropped!
+  assert.equal(res1.offers.length, 2);
+  assert.equal(res1.offers[0].storeName, 'eBay · Amazing Plush');
+  assert.equal(res1.offers[0].trustTier, 'past_seller');
+  assert.equal(res1.offers[0].trustBadge, '★');
+  assert.equal(res1.offers[0].landedPrice, 131.5);
+  assert.equal(res1.offers[1].storeId, 'zulus-games');
+  assert.equal(res1.offers[1].landedPrice, 134.98);
+
+  // Force refresh for a new product reuses cached OAuth token (oauthCalls stays 1)
+  await getSourcingOffers({
+    productName: 'Bloomburrow - Play Booster Box',
+    referenceLow: 150.0,
+    forceRefresh: true,
+  });
+  assert.equal(oauthCalls, 1);
+  assert.equal(browseCalls, 2);
+});
+
+

@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 
 import {
   DEFAULT_SHOPIFY_STORES,
+  DEFAULT_EBAY_CONFIG,
   DEFAULT_CAD_TO_USD_RATE,
   normalizeStoreDomain,
   mergeStoreSettings,
@@ -13,18 +14,31 @@ import {
   normalizeShopifySuggestItem,
   sortAndAnnotateOffers,
   selectTopCheaperOffers,
+  normalizeSellerKey,
+  mergeEbaySettings,
+  evaluateEbaySellerTrust,
+  normalizeEbayItem,
 } from '../lib/sourcing.js';
 
-test('DEFAULT_SHOPIFY_STORES seeds all 11 confirmed Shopify portals', () => {
-  assert.equal(DEFAULT_SHOPIFY_STORES.length, 11);
+test('DEFAULT_SHOPIFY_STORES seeds all 15 confirmed 1st-party Shopify portals', () => {
+  assert.equal(DEFAULT_SHOPIFY_STORES.length, 15);
   const domains = DEFAULT_SHOPIFY_STORES.map((s) => s.domain);
   assert.ok(domains.includes('unpluggedgamestore.com'));
   assert.ok(domains.includes('hobbiesville.com'));
   assert.ok(domains.includes('boardtopiagames.com'));
   assert.ok(domains.includes('kollectkorner.com'));
   assert.ok(domains.includes('burbankcards.com'));
+  assert.ok(domains.includes('zulusgames.com'));
+  assert.ok(domains.includes('collectorstore.com'));
+  assert.ok(domains.includes('cashcardsunlimited.com'));
+  assert.ok(domains.includes('sweetsandgeeks.com'));
+
   const kollect = DEFAULT_SHOPIFY_STORES.find((s) => s.id === 'kollect-korner');
   assert.equal(kollect.freeShipThreshold, 75);
+  const ccu = DEFAULT_SHOPIFY_STORES.find((s) => s.id === 'cash-cards-unlimited');
+  assert.equal(ccu.freeShipThreshold, 99);
+  const collector = DEFAULT_SHOPIFY_STORES.find((s) => s.id === 'collector-store');
+  assert.equal(collector.freeShipThreshold, 100);
   const hobbiesville = DEFAULT_SHOPIFY_STORES.find((s) => s.id === 'hobbiesville');
   assert.equal(hobbiesville.currency, 'CAD');
 });
@@ -39,7 +53,7 @@ test('normalizeStoreDomain strips protocol, www, paths, and rejects invalid valu
 
 test('mergeStoreSettings falls back to defaults and sanitizes saved/custom stores', () => {
   const defaults = mergeStoreSettings(null);
-  assert.equal(defaults.length, 11);
+  assert.equal(defaults.length, 15);
 
   const custom = mergeStoreSettings([
     {
@@ -57,7 +71,6 @@ test('mergeStoreSettings falls back to defaults and sanitizes saved/custom store
       freeShipThreshold: 120,
       flatShipping: 8.99,
     },
-    // duplicate domain should be ignored
     {
       name: 'Duplicate Shop',
       domain: 'https://mylocalshop.com/shop',
@@ -178,10 +191,10 @@ test('sortAndAnnotateOffers and selectTopCheaperOffers keep only top 2 cheaper d
       { storeId: 'b', url: 'https://b.com/1', inStock: true, landedPrice: 149.99 },
       { storeId: 'c', url: 'https://c.com/1', inStock: true, landedPrice: 138.00 },
       { storeId: 'a', url: 'https://a.com/1', inStock: true, landedPrice: 124.99 },
-      { storeId: 'a', url: 'https://a.com/1', inStock: true, landedPrice: 124.99 }, // dup
+      { storeId: 'a', url: 'https://a.com/1', inStock: true, landedPrice: 124.99 },
       { storeId: 'e', url: 'https://e.com/1', inStock: true, landedPrice: 131.50 },
-      { storeId: 'oos', url: 'https://oos.com/1', inStock: false, landedPrice: 99.0 }, // oos
-      { storeId: 'd', url: 'https://d.com/1', inStock: true, landedPrice: 142.0 }, // equal to ref
+      { storeId: 'oos', url: 'https://oos.com/1', inStock: false, landedPrice: 99.0 },
+      { storeId: 'd', url: 'https://d.com/1', inStock: true, landedPrice: 142.0 },
     ],
     142.0
   );
@@ -201,12 +214,165 @@ test('sortAndAnnotateOffers and selectTopCheaperOffers keep only top 2 cheaper d
   assert.equal(topTwo[0].deltaVsMarket, -17.01);
   assert.equal(topTwo[1].deltaVsMarket, -10.5);
 
-  // None cheaper returns empty array
   assert.deepEqual(
     selectTopCheaperOffers(
       [{ storeId: 'b', deltaVsMarket: 0 }, { storeId: 'c', deltaVsMarket: 5.0 }, { storeId: 'd', deltaVsMarket: null }],
       2
     ),
     []
+  );
+});
+
+test('normalizeSellerKey and mergeEbaySettings sanitize credentials and whitelist', () => {
+  assert.equal(normalizeSellerKey('Amazing Plush'), 'amazingplush');
+  assert.equal(normalizeSellerKey('amazing_plush!'), 'amazingplush');
+
+  const defaults = mergeEbaySettings(null);
+  assert.equal(defaults.minFeedbackPct, 99.5);
+  assert.equal(defaults.minFeedbackScore, 1000);
+  assert.equal(defaults.requireTopRated, true);
+  assert.deepEqual(defaults.pastSellers, DEFAULT_EBAY_CONFIG.pastSellers);
+
+  const custom = mergeEbaySettings({
+    enabled: true,
+    clientId: '  my-id  ',
+    clientSecret: '  my-secret  ',
+    pastSellers: ['Amazing Plush', 'amazing_plush', 'NewShop'],
+    minFeedbackPct: 99.8,
+    minFeedbackScore: 500,
+    requireTopRated: false,
+  });
+  assert.equal(custom.clientId, 'my-id');
+  assert.equal(custom.clientSecret, 'my-secret');
+  assert.deepEqual(custom.pastSellers, ['Amazing Plush', 'NewShop']);
+  assert.equal(custom.minFeedbackPct, 99.8);
+  assert.equal(custom.minFeedbackScore, 500);
+  assert.equal(custom.requireTopRated, false);
+});
+
+test('evaluateEbaySellerTrust enforces Past Seller whitelist or strict reputation gate', () => {
+  // Past seller bypasses score/top-rated threshold
+  const past = evaluateEbaySellerTrust(
+    { username: 'amazing_plush', feedbackPercentage: '98.0', feedbackScore: 200 },
+    { topRatedBuyingExperience: false }
+  );
+  assert.equal(past.trusted, true);
+  assert.equal(past.tier, 'past_seller');
+  assert.equal(past.badge, '★');
+
+  // High-rep Top-Rated seller passes
+  const verified = evaluateEbaySellerTrust(
+    { username: 'flipsidegaming', feedbackPercentage: '99.8', feedbackScore: 15000 },
+    { topRatedBuyingExperience: true }
+  );
+  assert.equal(verified.trusted, true);
+  assert.equal(verified.tier, 'verified_ebay');
+  assert.equal(verified.badge, '99.8%');
+
+  // Low feedback % rejected
+  assert.equal(
+    evaluateEbaySellerTrust(
+      { username: 'sketchyshop', feedbackPercentage: '97.2', feedbackScore: 5000 },
+      { topRatedBuyingExperience: true }
+    ).trusted,
+    false
+  );
+
+  // Low feedback score rejected
+  assert.equal(
+    evaluateEbaySellerTrust(
+      { username: 'brandnew', feedbackPercentage: '100', feedbackScore: 42 },
+      { topRatedBuyingExperience: true }
+    ).trusted,
+    false
+  );
+
+  // Non-Top-Rated rejected when requireTopRated is true
+  assert.equal(
+    evaluateEbaySellerTrust(
+      { username: 'nottrp', feedbackPercentage: '99.9', feedbackScore: 2500 },
+      { topRatedBuyingExperience: false }
+    ).trusted,
+    false
+  );
+});
+
+test('normalizeEbayItem filters auctions, non-US, untrusted sellers, and computes exact landed price', () => {
+  const target = 'Foundations - Play Booster Box';
+
+  // Valid verified eBay offer with paid shipping
+  const ok = normalizeEbayItem(
+    {
+      title: 'MTG Foundations Play Booster Display Box Sealed',
+      buyingOptions: ['FIXED_PRICE'],
+      itemLocation: { country: 'US' },
+      price: { value: '121.00', currency: 'USD' },
+      shippingOptions: [{ shippingCostType: 'FIXED', shippingCost: { value: '9.50', currency: 'USD' } }],
+      seller: { username: 'flipsidegaming', feedbackPercentage: '99.8', feedbackScore: 20000 },
+      topRatedBuyingExperience: true,
+      itemWebUrl: 'https://www.ebay.com/itm/123456',
+    },
+    target
+  );
+  assert.equal(ok.source, 'ebay');
+  assert.equal(ok.storeName, 'eBay · flipsidegaming');
+  assert.equal(ok.trustTier, 'verified_ebay');
+  assert.equal(ok.trustBadge, '99.8%');
+  assert.equal(ok.itemPrice, 121);
+  assert.equal(ok.shippingPrice, 9.5);
+  assert.equal(ok.landedPrice, 130.5);
+
+  // Untrusted cheaper seller silently dropped
+  assert.equal(
+    normalizeEbayItem(
+      {
+        title: 'MTG Foundations Play Booster Box',
+        buyingOptions: ['FIXED_PRICE'],
+        itemLocation: { country: 'US' },
+        price: { value: '89.99', currency: 'USD' },
+        shippingOptions: [{ shippingCostType: 'FREE' }],
+        seller: { username: 'fraudguy123', feedbackPercentage: '91.0', feedbackScore: 12 },
+        topRatedBuyingExperience: false,
+        itemWebUrl: 'https://www.ebay.com/itm/999',
+      },
+      target
+    ),
+    null
+  );
+
+  // Auction rejected
+  assert.equal(
+    normalizeEbayItem(
+      {
+        title: 'MTG Foundations Play Booster Box',
+        buyingOptions: ['AUCTION'],
+        itemLocation: { country: 'US' },
+        price: { value: '100.00', currency: 'USD' },
+        shippingOptions: [{ shippingCostType: 'FREE' }],
+        seller: { username: 'Amazing Plush', feedbackPercentage: '100', feedbackScore: 5000 },
+        topRatedBuyingExperience: true,
+        itemWebUrl: 'https://www.ebay.com/itm/555',
+      },
+      target
+    ),
+    null
+  );
+
+  // Non-US rejected
+  assert.equal(
+    normalizeEbayItem(
+      {
+        title: 'MTG Foundations Play Booster Box',
+        buyingOptions: ['FIXED_PRICE'],
+        itemLocation: { country: 'CN' },
+        price: { value: '100.00', currency: 'USD' },
+        shippingOptions: [{ shippingCostType: 'FREE' }],
+        seller: { username: 'Amazing Plush', feedbackPercentage: '100', feedbackScore: 5000 },
+        topRatedBuyingExperience: true,
+        itemWebUrl: 'https://www.ebay.com/itm/666',
+      },
+      target
+    ),
+    null
   );
 });

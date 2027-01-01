@@ -187,20 +187,104 @@
       color: var(--danger);
       background: var(--danger-bg);
     }
+    .ebay-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+    }
+    .ebay-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11.5px;
+      color: var(--text-muted);
+    }
+    .ebay-field-full {
+      grid-column: 1 / -1;
+    }
+    .ebay-thresholds {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1.2fr;
+      gap: 8px;
+      align-items: end;
+    }
+    .check-inline {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text);
+      cursor: pointer;
+      padding-bottom: 4px;
+    }
+    input[type="password"] {
+      width: 100%;
+      padding: 4px 6px;
+      font-size: 12px;
+      border: 1px solid var(--border);
+      border-radius: 5px;
+      background: var(--surface);
+      color: var(--text);
+    }
+    .hint {
+      font-size: 11px;
+      color: var(--text-muted);
+      margin: 0;
+    }
   </style>
 </head>
 <body>
   <div class="wrap">
     <header>
-      <h1>Trusted Shopify Stores</h1>
-      <p>Configure which stores are checked for the compact <strong>Buy Elsewhere</strong> table at the bottom of the side panel (shows only the 1–2 lowest cheaper offers).</p>
+      <h1>Trusted Sellers &amp; Sourcing Options</h1>
+      <p>Everything configured here feeds the compact <strong>Buy Elsewhere</strong> 2-row table at the bottom of the side panel. Only trusted 1st-party stores and verified eBay sellers are shown.</p>
     </header>
 
     <div id="status" class="status" role="status"></div>
 
     <section class="card">
       <div class="card-hdr">
-        <span>Active Portals</span>
+        <span>eBay Browse API &amp; Seller Trust Gate</span>
+        <label class="check-inline" style="padding: 0; text-transform: none; letter-spacing: 0;">
+          <input id="ebay-enabled" type="checkbox" checked />
+          Enabled
+        </label>
+      </div>
+      <div class="ebay-grid">
+        <label class="ebay-field">
+          Production Client ID (App ID)
+          <input id="ebay-client-id" type="text" placeholder="YourName-App-PRD-..." autocomplete="off" />
+        </label>
+        <label class="ebay-field">
+          Production Client Secret (Cert ID)
+          <input id="ebay-client-secret" type="password" placeholder="PRD-..." autocomplete="off" />
+        </label>
+        <label class="ebay-field ebay-field-full">
+          Past / Whitelisted eBay Sellers (comma-separated, always trusted ★)
+          <input id="ebay-past-sellers" type="text" placeholder="Amazing Plush, Collectibemadness, MattsToy" />
+        </label>
+      </div>
+      <div class="ebay-thresholds">
+        <label class="ebay-field">
+          Min Feedback %
+          <input id="ebay-min-pct" type="number" min="0" max="100" step="0.1" value="99.5" />
+        </label>
+        <label class="ebay-field">
+          Min Feedback Score
+          <input id="ebay-min-score" type="number" min="0" step="50" value="1000" />
+        </label>
+        <label class="check-inline">
+          <input id="ebay-top-rated" type="checkbox" checked />
+          Require Top-Rated Seller
+        </label>
+      </div>
+      <p class="hint">Stored locally in your browser only. Unverified, low-feedback, or non-US sellers are silently dropped even if cheaper.</p>
+    </section>
+
+    <section class="card">
+      <div class="card-hdr">
+        <span>Trusted Shopify Stores (1st-Party)</span>
         <span>Free ship ≥ $ &nbsp;/&nbsp; Flat ship $</span>
       </div>
       <div id="store-list" class="store-list"></div>

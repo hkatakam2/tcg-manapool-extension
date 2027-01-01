@@ -1115,11 +1115,13 @@ function renderBuyElsewhereBodyInner() {
 
   const offers = Array.isArray(state.sourcing?.offers) ? state.sourcing.offers : [];
   const checkedCount = state.sourcing?.checkedCount ?? 0;
+  const ebayChecked = Boolean(state.sourcing?.ebayChecked);
 
   if (offers.length === 0) {
+    const scope = ebayChecked ? ' & eBay' : '';
     const label = checkedCount > 0
-      ? `None cheaper across ${checkedCount} trusted stores`
-      : 'None cheaper across trusted stores';
+      ? `None cheaper across ${checkedCount} trusted stores${scope}`
+      : `None cheaper across trusted stores${scope}`;
     return `<div class="buy-empty-row"><span>${escapeHtml(label)}</span><span class="mono">—</span></div>`;
   }
 
@@ -1137,11 +1139,18 @@ function renderBuyElsewhereBodyInner() {
       const cadTag = offer.currencyNote
         ? `<span class="buy-cad-tag" title="${escapeHtml(offer.originalPrice ? `CA$${offer.originalPrice.toFixed(2)} est. USD` : 'CAD→USD est.')}">CAD</span>`
         : '';
+      const trustTag =
+        offer.trustTier === 'past_seller'
+          ? '<span class="buy-trust-star" title="Past trusted eBay seller">★</span>'
+          : offer.trustTier === 'verified_ebay' && offer.trustBadge
+            ? `<span class="buy-trust-pct mono" title="Verified Top-Rated eBay seller (${escapeHtml(offer.feedbackScore ?? '')} feedback)">${escapeHtml(offer.trustBadge)}</span>`
+            : '';
       const tooltip = `${offer.title} · ${offer.storeName} · ${fmtMoney(offer.itemPrice)} + ${offer.shippingPrice > 0 ? fmtMoney(offer.shippingPrice) : '$0.00'} ship = ${fmtMoney(offer.landedPrice)}`;
       return `
         <div class="buy-row" title="${escapeHtml(tooltip)}">
           <div class="buy-store-cell">
             <span class="buy-store-name">${escapeHtml(offer.storeName)}</span>
+            ${trustTag}
             ${cadTag}
           </div>
           <div class="buy-metrics mono">

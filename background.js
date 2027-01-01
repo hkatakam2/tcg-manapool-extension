@@ -21,9 +21,12 @@ import {
 } from './lib/history.js';
 import {
   DEFAULT_SHOPIFY_STORES,
+  DEFAULT_EBAY_CONFIG,
   mergeStoreSettings,
+  mergeEbaySettings,
   buildShopifySearchQuery,
   normalizeShopifySuggestItem,
+  normalizeEbayItem,
   sortAndAnnotateOffers,
   selectTopCheaperOffers,
 } from './lib/sourcing.js';
@@ -814,23 +817,152 @@ async function getComparison(url, forceRefresh = false) {
   };
 }
 
+let ebayTokenState = {
+  clientId: null,
+  accessToken: null,
+  expiresAt: 0,
+};
+
 async function getSourcingSettings() {
   try {
     const stored = await chrome.storage.local.get(SOURCING_SETTINGS_KEY);
-    const saved = stored?.[SOURCING_SETTINGS_KEY]?.stores;
-    return mergeStoreSettings(saved);
+    const savedObj = stored?.[SOURCING_SETTINGS_KEY];
+    return {
+      stores: mergeStoreSettings(savedObj?.stores),
+      ebay: mergeEbaySettings(savedObj?.ebay),
+    };
   } catch {
-    return mergeStoreSettings(DEFAULT_SHOPIFY_STORES);
+    return {
+      stores: mergeStoreSettings(DEFAULT_SHOPIFY_STORES),
+      ebay: mergeEbaySettings(DEFAULT_EBAY_CONFIG),
+    };
   }
 }
 
-async function saveSourcingSettings(stores) {
-  const normalized = mergeStoreSettings(stores);
+async function saveSourcingSettings(payload) {
+  let nextStores;
+  let nextEbay;
+
+  if (Array.isArray(payload)) {
+    const existing = await getSourcingSettings();
+    nextStores = mergeStoreSettings(payload);
+    nextEbay = existing.ebay;
+  } else {
+    const existing = await getSourcingSettings();
+    nextStores = mergeStoreSettings(payload?.stores ?? existing.stores);
+    nextEbay = mergeEbaySettings(payload?.ebay ?? existing.ebay);
+  }
+
   await chrome.storage.local.set({
-    [SOURCING_SETTINGS_KEY]: { stores: normalized },
+    [SOURCING_SETTINGS_KEY]: {
+      stores: nextStores,
+      ebay: nextEbay,
+    },
   });
+  if (ebayTokenState.clientId && ebayTokenState.clientId !== nextEbay.clientId) {
+    ebayTokenState = { clientId: null, accessToken: null, expiresAt: 0 };
+  }
   sourcingCache.clear();
-  return normalized;
+  return { stores: nextStores, ebay: nextEbay };
+}
+
+async function getEbayAccessToken(ebayConfig) {
+  const { clientId, clientSecret } = ebayConfig || {};
+  if (!clientId || !clientSecret) {
+    throw new Error('Missing eBay credentials');
+  }
+
+  if (
+    ebayTokenState.clientId === clientId &&
+    ebayTokenState.accessToken &&
+    Date.now() < ebayTokenState.expiresAt - 60_000
+  ) {
+    return ebayTokenState.accessToken;
+  }
+
+  const basicAuth = btoa(`${clientId}:${clientSecret}`);
+  const signal =
+    typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+      ? AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS)
+      : undefined;
+
+  const res = await fetchWithTimeout('https://api.ebay.com/identity/v1/oauth2/token', {
+    method: 'POST',
+    headers: {
+      Authorization: `Basic ${basicAuth}`,
+      'Content-Type': 'application/x-www-form-urlencoded',
+    },
+    body: 'grant_type=client_credentials&scope=https%3A%2F%2Fapi.ebay.com%2Foauth%2Fapi_scope',
+    ...(signal ? { signal } : {}),
+  });
+
+  if (!res.ok) {
+    throw new Error(`eBay OAuth HTTP ${res.status}`);
+  }
+
+  const data = await res.json();
+  const accessToken = typeof data?.access_token === 'string' ? data.access_token : '';
+  const expiresInSec = Number(data?.expires_in) || 7200;
+  if (!accessToken) {
+    throw new Error('eBay OAuth missing access_token');
+  }
+
+  ebayTokenState = {
+    clientId,
+    accessToken,
+    expiresAt: Date.now() + expiresInSec * 1000,
+  };
+  return accessToken;
+}
+
+async function fetchEbayOffers(ebayConfig, productName) {
+  if (!ebayConfig?.enabled || !ebayConfig?.clientId || !ebayConfig?.clientSecret) {
+    return { offers: [], error: null, checked: false };
+  }
+
+  const query = buildShopifySearchQuery(productName);
+  if (!query) {
+    return { offers: [], error: null, checked: false };
+  }
+
+  try {
+    const token = await getEbayAccessToken(ebayConfig);
+    const url =
+      'https://api.ebay.com/buy/browse/v1/item_summary/search' +
+      `?q=${encodeURIComponent(query)}` +
+      '&filter=buyingOptions:{FIXED_PRICE},itemLocationCountry:US,priceCurrency:USD' +
+      '&sort=price&limit=25';
+
+    const signal =
+      typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
+        ? AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS)
+        : undefined;
+
+    const res = await fetchWithTimeout(url, {
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'X-EBAY-C-MARKETPLACE-ID': 'EBAY_US',
+        Accept: 'application/json',
+      },
+      ...(signal ? { signal } : {}),
+    });
+
+    if (!res.ok) {
+      return { offers: [], error: `HTTP ${res.status}`, checked: true };
+    }
+
+    const payload = await res.json();
+    const summaries = Array.isArray(payload?.itemSummaries) ? payload.itemSummaries : [];
+    const offers = [];
+    for (const item of summaries) {
+      const normalized = normalizeEbayItem(item, productName, ebayConfig);
+      if (normalized) offers.push(normalized);
+    }
+
+    return { offers, error: null, checked: true };
+  } catch (err) {
+    return { offers: [], error: err?.message || 'eBay request failed', checked: true };
+  }
 }
 
 async function fetchShopifyStoreOffers(store, productName) {
@@ -890,29 +1022,35 @@ async function getSourcingOffers({
       offers: [],
       totalMatches: 0,
       checkedCount: 0,
+      ebayChecked: false,
       failedStores: [],
       fetchedAt: Date.now(),
     };
   }
 
-  const stores = await getSourcingSettings();
+  const { stores, ebay } = await getSourcingSettings();
   const enabledStores = stores.filter((s) => s.enabled !== false);
   const storeSig = enabledStores
     .map((s) => `${s.domain}:${s.freeShipThreshold}:${s.flatShipping}:${s.currency}`)
     .sort()
     .join(',');
-  const cacheKey = `${cleanName.toLowerCase()}|${storeSig}`;
+  const ebayReady = Boolean(ebay?.enabled && ebay?.clientId && ebay?.clientSecret);
+  const ebaySig = ebayReady
+    ? `ebay:1:${ebay.minFeedbackPct}:${ebay.minFeedbackScore}:${ebay.requireTopRated}:${(ebay.pastSellers || []).join(';')}`
+    : 'ebay:0';
+  const cacheKey = `${cleanName.toLowerCase()}|${storeSig}|${ebaySig}`;
 
   let rawResult = forceRefresh ? undefined : sourcingCache.get(cacheKey);
   if (!rawResult) {
     rawResult = await dedupeInflight(inflightRequests.sourcing, cacheKey, async () => {
-      const settled = await Promise.allSettled(
-        enabledStores.map((store) => fetchShopifyStoreOffers(store, cleanName))
-      );
+      const [shopifySettled, ebayRes] = await Promise.all([
+        Promise.allSettled(enabledStores.map((store) => fetchShopifyStoreOffers(store, cleanName))),
+        fetchEbayOffers(ebay, cleanName),
+      ]);
 
       const collected = [];
       const failedStores = [];
-      settled.forEach((entry, idx) => {
+      shopifySettled.forEach((entry, idx) => {
         const store = enabledStores[idx];
         if (entry.status === 'fulfilled') {
           if (Array.isArray(entry.value?.offers)) {
@@ -926,9 +1064,19 @@ async function getSourcingOffers({
         }
       });
 
+      if (ebayRes?.checked) {
+        if (Array.isArray(ebayRes.offers)) {
+          collected.push(...ebayRes.offers);
+        }
+        if (ebayRes.error) {
+          failedStores.push('eBay');
+        }
+      }
+
       const result = {
         offers: collected,
         checkedCount: enabledStores.length,
+        ebayChecked: Boolean(ebayRes?.checked),
         failedStores,
         fetchedAt: Date.now(),
       };
@@ -947,6 +1095,7 @@ async function getSourcingOffers({
     offers: selectTopCheaperOffers(annotated, 2),
     totalMatches: annotated.length,
     checkedCount: rawResult.checkedCount,
+    ebayChecked: Boolean(rawResult.ebayChecked),
     failedStores: rawResult.failedStores,
     fetchedAt: rawResult.fetchedAt,
   };
@@ -988,14 +1137,17 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
 
     if (message.type === 'GET_SOURCING_SETTINGS') {
       getSourcingSettings()
-        .then((stores) => sendResponse({ ok: true, stores }))
+        .then(({ stores, ebay }) => sendResponse({ ok: true, stores, ebay }))
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
       return true;
     }
 
     if (message.type === 'SAVE_SOURCING_SETTINGS') {
-      saveSourcingSettings(message.stores)
-        .then((stores) => sendResponse({ ok: true, stores }))
+      const payload = message.ebay !== undefined
+        ? { stores: message.stores, ebay: message.ebay }
+        : message.stores;
+      saveSourcingSettings(payload)
+        .then(({ stores, ebay }) => sendResponse({ ok: true, stores, ebay }))
         .catch((err) => sendResponse({ ok: false, error: err?.message || 'Unexpected error' }));
       return true;
     }
@@ -1051,6 +1203,7 @@ function resetCachesForTesting() {
   tcgHistoryCache.clear();
   mpRawHistoryCache.clear();
   sourcingCache.clear();
+  ebayTokenState = { clientId: null, accessToken: null, expiresAt: 0 };
   inflightRequests.tcgDetails.clear();
   inflightRequests.tcgListings.clear();
   inflightRequests.tcgSales.clear();
