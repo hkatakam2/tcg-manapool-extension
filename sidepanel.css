@@ -788,3 +788,250 @@ html, body {
   justify-content: space-between;
   align-items: center;
 }
+
+/* 30d Trend & Velocity Row (Issue #16) */
+.prices-trend-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+}
+
+.prices-trend-col {
+  padding: 3px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-muted);
+  min-width: 0;
+  white-space: nowrap;
+}
+
+.trend-label {
+  font-size: 9px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--text-muted);
+}
+
+.trend-values {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 3px;
+  font-size: 10px;
+  min-width: 0;
+}
+
+.trend-up {
+  color: var(--success);
+  font-weight: 700;
+}
+
+.trend-down {
+  color: var(--danger);
+  font-weight: 700;
+}
+
+.trend-flat,
+.trend-muted,
+.trend-sep {
+  color: var(--text-muted);
+  font-weight: 500;
+}
+
+.trend-vel {
+  color: var(--text);
+  font-weight: 600;
+}
+
+/* Collapsible Price History Card (Issue #17) */
+.history-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 8px 4px;
+  background: var(--bg);
+  border-bottom: 1px solid var(--border);
+}
+
+.history-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.history-pill {
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-muted);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-size: 10px;
+  font-weight: 700;
+  cursor: pointer;
+  line-height: 1.4;
+}
+
+.history-pill:hover {
+  background: var(--surface-alt);
+  color: var(--text);
+}
+
+.history-pill.active {
+  background: var(--primary);
+  color: var(--primary-fg);
+  border-color: var(--primary);
+}
+
+.history-legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+}
+
+.legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.legend-swatch {
+  display: inline-block;
+  width: 10px;
+  height: 0;
+  border-top-width: 2px;
+}
+
+.swatch-tcg {
+  border-top-style: solid;
+  border-top-color: var(--accent);
+}
+
+.swatch-mp {
+  border-top-style: dashed;
+  border-top-color: #7c3aed;
+}
+
+.history-loading {
+  padding: 8px;
+}
+
+.history-skeleton {
+  height: 52px;
+}
+
+.history-chart-wrap {
+  position: relative;
+  padding: 6px 8px 4px;
+}
+
+.history-axis-labels {
+  position: absolute;
+  top: 6px;
+  bottom: 4px;
+  left: 8px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  pointer-events: none;
+  font-size: 9px;
+  color: var(--text-muted);
+  line-height: 1;
+}
+
+.history-axis-labels span {
+  background: rgba(255, 255, 255, 0.85);
+  padding: 0 2px;
+  border-radius: 2px;
+}
+
+.history-sparkline {
+  display: block;
+  width: 100%;
+  height: 52px;
+}
+
+.spark-grid {
+  stroke: var(--border);
+  stroke-width: 1;
+  stroke-dasharray: 2 3;
+}
+
+.spark-line {
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.spark-tcg {
+  stroke: var(--accent);
+}
+
+.spark-mp {
+  stroke: #7c3aed;
+  stroke-dasharray: 3.5 2.5;
+}
+
+.spark-tcg-dot {
+  fill: var(--accent);
+}
+
+.spark-mp-dot {
+  fill: #7c3aed;
+}
+
+.history-empty {
+  padding: 14px 8px;
+  text-align: center;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.history-stats-split {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  border-top: 1px solid var(--border);
+}
+
+.history-stat-col {
+  padding: 4px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.history-stat-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px;
+  font-size: 10px;
+  color: var(--text-muted);
+  min-width: 0;
+}
+
+.history-stat-row strong {
+  color: var(--text);
+  font-weight: 700;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-stat-row strong.trend-up {
+  color: var(--success);
+}
+
+.history-stat-row strong.trend-down {
+  color: var(--danger);
+}
+
