@@ -939,7 +939,49 @@ html, body {
 }
 
 .history-skeleton {
-  height: 38px;
+  height: 86px;
+}
+
+.history-hover-bar {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  font-size: 9px;
+  line-height: 1.3;
+  color: var(--text-muted);
+  background: var(--surface);
+  border-bottom: 1px solid var(--surface-alt);
+}
+
+.history-hover-col {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 2px 6px;
+  min-height: 16px;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.history-hover-bar .hover-empty {
+  opacity: 0.55;
+}
+
+.history-hover-bar .hover-date {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.history-hover-bar .hover-tcg {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.history-hover-bar .hover-mp {
+  color: #7c3aed;
+  font-weight: 600;
 }
 
 .history-chart-wrap {
@@ -971,7 +1013,10 @@ html, body {
 .history-sparkline {
   display: block;
   width: 100%;
-  height: 38px;
+  height: auto;
+  aspect-ratio: 344 / 68;
+  cursor: crosshair;
+  touch-action: none;
 }
 
 .spark-grid {
@@ -1002,6 +1047,38 @@ html, body {
 
 .spark-mp-dot {
   fill: #7c3aed;
+}
+
+.spark-hover-layer {
+  pointer-events: none;
+}
+
+.spark-crosshair {
+  stroke: var(--text-muted);
+  stroke-width: 1;
+  stroke-dasharray: 2 2;
+  pointer-events: none;
+}
+
+.spark-active-dot {
+  stroke: var(--surface);
+  stroke-width: 1.5;
+  pointer-events: none;
+}
+
+.history-date-ticks {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 6px 3px;
+  background: var(--surface);
+  font-size: 8.5px;
+  color: var(--text-muted);
+  line-height: 1;
+}
+
+.history-date-ticks.single {
+  justify-content: center;
 }
 
 .history-empty {
