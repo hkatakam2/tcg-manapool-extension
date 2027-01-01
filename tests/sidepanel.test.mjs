@@ -1,0 +1,237 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+
+function sleep(ms) {
+  return new Promise((r) => setTimeout(r, ms));
+}
+
+function makeSampleComparison(url, productName = 'AFR Collector Pack', tcgId = 238746) {
+  return {
+    status: 'ok',
+    sourceSite: url.includes('manapool.com') ? 'manapool' : 'tcgplayer',
+    productName,
+    setCode: 'AFR',
+    tcgplayer: { productId: tcgId, name: productName, lowestPrice: 38, lowestPriceWithShipping: 42.99, marketPrice: 44, url: `https://www.tcgplayer.com/product/${tcgId}` },
+    manapool: { productId: 'mp-1', tcgplayerId: tcgId, setCode: 'AFR', name: productName, lowPrice: 39.98, marketPrice: 42, availableQuantity: 5, url: 'https://manapool.com/sealed/afr/collector-booster-pack' },
+    manapoolDepth: null,
+    manapoolSales: null,
+    manapoolSealedId: 'mtgjson-1',
+    tcgplayerDepth: { listingsLoaded: true, listings: null, latestSales: null },
+    sellerInventory: { tcgplayer: { status: 'signed_out' }, manapool: { status: 'signed_out' } },
+    tcgError: null,
+    fallbackUrls: {},
+    catalogAsOf: '2026-12-31T00:00:00Z',
+    fetchedAt: Date.now(),
+  };
+}
+
+function makeSampleHistory() {
+  const baseTs = Date.UTC(2026, 11, 1);
+  const points = Array.from({ length: 10 }, (_, i) => {
+    const ts = baseTs + i * 86_400_000;
+    return { date: new Date(ts).toISOString().slice(0, 10), ts, price: 40 + i, quantity: 2 };
+  });
+  return {
+    window: '1M',
+    tcgplayer: { window: '1M', points, minPrice: 40, maxPrice: 49, changePct: 10, totalUnitsSold: 20, isTruncated: false },
+    manapool: { window: '1M', points, minPrice: 40, maxPrice: 49, changePct: 10, totalUnitsSold: 20, isTruncated: false },
+    fetchedAt: Date.now(),
+  };
+}
+
+function createSidepanelMock({ initialUrl, sendMessage }) {
+  const elements = new Map();
+  const counters = { getElementById: 0, getBoundingClientRect: 0, innerHtmlWrites: 0, setAttribute: 0, skeletons: 0, sendMessage: 0, getComparison: 0 };
+
+  function makeClassList() {
+    const set = new Set();
+    return {
+      add(...cls) { cls.forEach((c) => set.add(c)); },
+      remove(...cls) { cls.forEach((c) => set.delete(c)); },
+      toggle(c, force) { if (force) set.add(c); else set.delete(c); },
+      contains(c) { return set.has(c); },
+    };
+  }
+
+  function getEl(id) {
+    if (!elements.has(id)) {
+      let html = '';
+      const listeners = new Map();
+      const el = {
+        id,
+        textContent: '',
+        classList: makeClassList(),
+        dataset: {},
+        style: {},
+        isConnected: true,
+        get innerHTML() { return html; },
+        set innerHTML(val) {
+          html = String(val ?? '');
+          counters.innerHtmlWrites += 1;
+          if (id === 'content' && html.includes('class="skeleton"')) counters.skeletons += 1;
+        },
+        setAttribute() { counters.setAttribute += 1; },
+        getBoundingClientRect() {
+          counters.getBoundingClientRect += 1;
+          return { left: 0, top: 0, width: 344, height: 68 };
+        },
+        addEventListener(type, fn) {
+          if (!listeners.has(type)) listeners.set(type, []);
+          listeners.get(type).push(fn);
+        },
+        dispatchEvent(type, ev = {}) {
+          for (const fn of listeners.get(type) || []) fn(ev);
+        },
+        querySelectorAll() { return []; },
+        contains() { return false; },
+      };
+      elements.set(id, el);
+    }
+    return elements.get(id);
+  }
+
+  let onMessageListener = null;
+  let activeUrl = initialUrl;
+  let nextRaf = 1;
+  const rafMap = new Map();
+
+  globalThis.document = {
+    getElementById(id) {
+      counters.getElementById += 1;
+      return getEl(id);
+    },
+  };
+  globalThis.chrome = {
+    windows: { async getCurrent() { return { id: 1 }; } },
+    tabs: { async query() { return [{ url: activeUrl, windowId: 1 }]; } },
+    runtime: {
+      onMessage: { addListener(fn) { onMessageListener = fn; } },
+      async sendMessage(msg) {
+        counters.sendMessage += 1;
+        if (msg?.type === 'GET_COMPARISON') counters.getComparison += 1;
+        return sendMessage(msg);
+      },
+    },
+  };
+  globalThis.requestAnimationFrame = (cb) => {
+    const id = nextRaf++;
+    rafMap.set(id, cb);
+    return id;
+  };
+  globalThis.cancelAnimationFrame = (id) => rafMap.delete(id);
+
+  return {
+    counters,
+    getEl,
+    setActiveUrl(u) { activeUrl = u; },
+    emitTabChanged(url) { onMessageListener?.({ type: 'ACTIVE_TAB_CHANGED', url, windowId: 1 }); },
+    flushRaf() {
+      const batch = Array.from(rafMap.values());
+      rafMap.clear();
+      batch.forEach((cb) => cb(Date.now()));
+    },
+    resetCounters() { Object.keys(counters).forEach((k) => { counters[k] = 0; }); },
+  };
+}
+
+let mountSeq = 0;
+async function mountSidepanel(mock) {
+  mountSeq += 1;
+  await import(`../sidepanel.js?test=${mountSeq}-${Date.now()}`);
+  await sleep(30);
+  return mock;
+}
+
+test('sidepanel dedupes cosmetic URL changes and serves A->B->A from in-panel LRU', async () => {
+  const urlA = 'https://www.tcgplayer.com/product/238746/afr-pack';
+  const urlB = 'https://www.tcgplayer.com/product/999001/mh2-box';
+
+  const mock = createSidepanelMock({
+    initialUrl: urlA,
+    sendMessage: async (msg) => {
+      await sleep(5);
+      if (msg.type === 'GET_COMPARISON') return { ok: true, result: makeSampleComparison(msg.url) };
+      if (msg.type === 'GET_HISTORY') return { ok: true, result: makeSampleHistory() };
+      if (msg.type === 'GET_SOURCING') return { ok: true, result: { productName: 'AFR Collector Pack', offers: [], checkedCount: 1 } };
+      return { ok: true };
+    },
+  });
+  await mountSidepanel(mock);
+  mock.resetCounters();
+
+  // Cosmetic URL updates on same product do not reload or flash skeleton
+  mock.emitTabChanged(`${urlA}?Language=English`);
+  mock.emitTabChanged(`${urlA}#reviews`);
+  mock.emitTabChanged(`${urlA}/`);
+  await sleep(20);
+  assert.equal(mock.counters.getComparison, 0);
+  assert.equal(mock.counters.skeletons, 0);
+
+  // Switch to B (fast cache hit -> 0 skeleton flashes)
+  mock.emitTabChanged(urlB);
+  await sleep(25);
+  assert.equal(mock.counters.getComparison, 1);
+  assert.equal(mock.counters.skeletons, 0);
+
+  // Switch back to A (in-panel LRU hit -> 0 IPC calls)
+  mock.resetCounters();
+  mock.emitTabChanged(urlA);
+  await sleep(15);
+  assert.equal(mock.counters.sendMessage, 0);
+  assert.equal(mock.counters.skeletons, 0);
+
+  // Manual Refresh bypasses LRU and fetches fresh
+  mock.setActiveUrl(urlA);
+  mock.getEl('refresh-btn').dispatchEvent('click');
+  await sleep(25);
+  assert.equal(mock.counters.getComparison, 1);
+});
+
+test('sidepanel delays skeleton for slow loads and batches history hover with rAF + cached refs', async () => {
+  const urlA = 'https://www.tcgplayer.com/product/238746/afr-pack';
+  let delayMs = 0;
+
+  const mock = createSidepanelMock({
+    initialUrl: urlA,
+    sendMessage: async (msg) => {
+      if (delayMs > 0) await sleep(delayMs);
+      if (msg.type === 'GET_COMPARISON') return { ok: true, result: makeSampleComparison(msg.url) };
+      if (msg.type === 'GET_HISTORY') return { ok: true, result: makeSampleHistory() };
+      if (msg.type === 'GET_SOURCING') return { ok: true, result: { productName: 'AFR Collector Pack', offers: [], checkedCount: 1 } };
+      return { ok: true };
+    },
+  });
+  await mountSidepanel(mock);
+  await sleep(20);
+
+  // Hover batching: 8 pointermove events on same point within one frame -> 1 DOM update
+  const cardEl = mock.getEl('history-card');
+  const svgEl = mock.getEl('history-sparkline-svg');
+  mock.resetCounters();
+  for (let i = 0; i < 8; i += 1) {
+    cardEl.dispatchEvent('pointermove', {
+      clientX: 100,
+      target: { closest: (sel) => (sel === '#history-sparkline-svg' ? svgEl : null) },
+    });
+  }
+  mock.flushRaf();
+  assert.equal(mock.counters.getBoundingClientRect, 1);
+  assert.equal(mock.counters.innerHtmlWrites, 2); // tcg + mp hover cols once
+
+  // Moving slightly on the same snapped point skips redundant DOM writes
+  mock.counters.innerHtmlWrites = 0;
+  cardEl.dispatchEvent('pointermove', {
+    clientX: 100,
+    target: { closest: (sel) => (sel === '#history-sparkline-svg' ? svgEl : null) },
+  });
+  mock.flushRaf();
+  assert.equal(mock.counters.innerHtmlWrites, 0);
+
+  // Slow miss (>90ms) shows loading skeleton
+  delayMs = 150;
+  mock.resetCounters();
+  mock.emitTabChanged('https://www.tcgplayer.com/product/888888/slow-box');
+  await sleep(120);
+  assert.equal(mock.counters.skeletons, 1);
+  await sleep(80);
+});

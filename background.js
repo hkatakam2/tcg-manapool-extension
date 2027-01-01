@@ -33,6 +33,7 @@ import {
   normalizeEbayItem,
   normalizeSerpApiShoppingItem,
   normalizeCardKingdomSealedCatalog,
+  buildCardKingdomCatalogIndex,
   parseBigCommerceSearchHtml,
   sortAndAnnotateOffers,
   selectTopCheaperOffers,
@@ -59,6 +60,10 @@ const FETCH_TIMEOUT_MS = 10_000; // 10 seconds
 const SHOPIFY_FETCH_TIMEOUT_MS = 6_000; // 6 seconds
 const SERPAPI_FETCH_TIMEOUT_MS = 8_000; // 8 seconds
 const DEFAULT_CACHE_MAX_ENTRIES = 100;
+const SESSION_CACHE_KEY = 'hotSessionCache';
+const SESSION_MAX_ENTRIES = 25;
+const TCG_SIGNED_OUT_TTL_MS = 5 * 60 * 1000; // 5 minutes
+const SESSION_PERSIST_DEBOUNCE_MS = 25;
 
 class TtlCache {
   constructor(ttlMs, maxEntries = DEFAULT_CACHE_MAX_ENTRIES) {
@@ -91,6 +96,36 @@ class TtlCache {
       this.map.delete(oldestKey);
     }
     this.map.set(key, { fetchedAt: Date.now(), data });
+  }
+
+  serialize(maxEntries = SESSION_MAX_ENTRIES) {
+    const now = Date.now();
+    const entries = [];
+    for (const [key, entry] of this.map.entries()) {
+      if (!entry || now - entry.fetchedAt >= this.ttlMs) continue;
+      entries.push([key, entry.fetchedAt, entry.data]);
+    }
+    if (entries.length > maxEntries) {
+      return entries.slice(entries.length - maxEntries);
+    }
+    return entries;
+  }
+
+  hydrate(entries) {
+    if (!Array.isArray(entries)) return;
+    const now = Date.now();
+    for (const row of entries) {
+      if (!Array.isArray(row) || row.length < 3) continue;
+      const [key, fetchedAt, data] = row;
+      if (typeof fetchedAt !== 'number' || now - fetchedAt >= this.ttlMs) continue;
+      if (this.map.has(key)) continue;
+      while (this.map.size >= this.maxEntries) {
+        const oldestKey = this.map.keys().next().value;
+        if (oldestKey === undefined) break;
+        this.map.delete(oldestKey);
+      }
+      this.map.set(key, { fetchedAt, data });
+    }
   }
 
   clear() {
@@ -156,6 +191,132 @@ const inflightRequests = {
   sourcing: new Map(),
 };
 
+let tcgSignedOutUntil = 0;
+let sourcingSettingsCache = null;
+let sessionHydrated = false;
+let sessionHydrationPromise = null;
+let sessionPersistTimer = null;
+let sessionPersistPromise = null;
+const lastNotifiedByWindow = new Map();
+
+function urlIdentity(url) {
+  return parseProductUrl(url).canonicalUrl || (url || '');
+}
+
+function hasSessionStorage() {
+  return (
+    typeof chrome !== 'undefined' &&
+    typeof chrome?.storage?.session?.get === 'function' &&
+    typeof chrome?.storage?.session?.set === 'function'
+  );
+}
+
+async function ensureSessionHydrated() {
+  if (sessionHydrated || !hasSessionStorage()) {
+    sessionHydrated = true;
+    return;
+  }
+  if (sessionHydrationPromise) {
+    return sessionHydrationPromise;
+  }
+  sessionHydrationPromise = (async () => {
+    try {
+      const stored = await chrome.storage.session.get(SESSION_CACHE_KEY);
+      const snap = stored?.[SESSION_CACHE_KEY];
+      if (snap && typeof snap === 'object') {
+        tcgCache.hydrate(snap.tcgCache);
+        mpDepthCache.hydrate(snap.mpDepthCache);
+        mpSalesCache.hydrate(snap.mpSalesCache);
+        tcgListingsCache.hydrate(snap.tcgListingsCache);
+        tcgSalesCache.hydrate(snap.tcgSalesCache);
+        tcgInventoryCache.hydrate(snap.tcgInventoryCache);
+        tcgHistoryCache.hydrate(snap.tcgHistoryCache);
+        mpRawHistoryCache.hydrate(snap.mpRawHistoryCache);
+        sourcingCache.hydrate(snap.sourcingCache);
+        if (
+          snap.ebayTokenState &&
+          typeof snap.ebayTokenState.accessToken === 'string' &&
+          typeof snap.ebayTokenState.expiresAt === 'number' &&
+          Date.now() < snap.ebayTokenState.expiresAt - 60_000
+        ) {
+          ebayTokenState = {
+            clientId: snap.ebayTokenState.clientId || null,
+            accessToken: snap.ebayTokenState.accessToken,
+            expiresAt: snap.ebayTokenState.expiresAt,
+          };
+        }
+        if (typeof snap.tcgSignedOutUntil === 'number' && Date.now() < snap.tcgSignedOutUntil) {
+          tcgSignedOutUntil = snap.tcgSignedOutUntil;
+        }
+      }
+    } catch {
+      // Ignore session storage errors and proceed with cold memory caches
+    } finally {
+      sessionHydrated = true;
+      sessionHydrationPromise = null;
+    }
+  })();
+  return sessionHydrationPromise;
+}
+
+async function persistSessionNow() {
+  if (!hasSessionStorage()) return;
+  try {
+    const payload = {
+      tcgCache: tcgCache.serialize(SESSION_MAX_ENTRIES),
+      mpDepthCache: mpDepthCache.serialize(SESSION_MAX_ENTRIES),
+      mpSalesCache: mpSalesCache.serialize(SESSION_MAX_ENTRIES),
+      tcgListingsCache: tcgListingsCache.serialize(SESSION_MAX_ENTRIES),
+      tcgSalesCache: tcgSalesCache.serialize(SESSION_MAX_ENTRIES),
+      tcgInventoryCache: tcgInventoryCache.serialize(SESSION_MAX_ENTRIES),
+      tcgHistoryCache: tcgHistoryCache.serialize(SESSION_MAX_ENTRIES),
+      mpRawHistoryCache: mpRawHistoryCache.serialize(SESSION_MAX_ENTRIES),
+      sourcingCache: sourcingCache.serialize(SESSION_MAX_ENTRIES),
+      ebayTokenState:
+        ebayTokenState.accessToken && Date.now() < ebayTokenState.expiresAt - 60_000
+          ? ebayTokenState
+          : { clientId: null, accessToken: null, expiresAt: 0 },
+      tcgSignedOutUntil: Date.now() < tcgSignedOutUntil ? tcgSignedOutUntil : 0,
+    };
+    await chrome.storage.session.set({ [SESSION_CACHE_KEY]: payload });
+  } catch {
+    // Ignore session storage quota/write errors
+  }
+}
+
+function scheduleSessionPersist() {
+  if (!hasSessionStorage()) return;
+  if (sessionPersistTimer != null) return;
+  sessionPersistTimer = setTimeout(() => {
+    sessionPersistTimer = null;
+    sessionPersistPromise = persistSessionNow().finally(() => {
+      sessionPersistPromise = null;
+    });
+  }, SESSION_PERSIST_DEBOUNCE_MS);
+  sessionPersistTimer.unref?.();
+}
+
+async function flushSessionPersistForTesting() {
+  if (sessionPersistTimer != null) {
+    clearTimeout(sessionPersistTimer);
+    sessionPersistTimer = null;
+    await persistSessionNow();
+    return;
+  }
+  if (sessionPersistPromise) {
+    await sessionPersistPromise;
+  }
+}
+
+if (typeof chrome !== 'undefined' && chrome?.storage?.onChanged?.addListener) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === 'local' && changes && SOURCING_SETTINGS_KEY in changes) {
+      sourcingSettingsCache = null;
+      sourcingCache.clear();
+    }
+  });
+}
+
 function configureSidePanel() {
   if (typeof chrome !== 'undefined' && chrome?.sidePanel?.setPanelBehavior) {
     chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
@@ -217,17 +378,7 @@ async function hydrateCatalogFromStorage() {
   }
 }
 
-async function ensureManaPoolCatalog(forceRefresh = false) {
-  await hydrateCatalogFromStorage();
-
-  const isFresh =
-    catalogState.items.length > 0 &&
-    Date.now() - catalogState.fetchedAt < MP_CACHE_TTL_MS;
-
-  if (isFresh && !forceRefresh) {
-    return catalogState;
-  }
-
+function startManaPoolCatalogFetch(forceRefresh = false) {
   if (inflightCatalogPromise) {
     return inflightCatalogPromise;
   }
@@ -286,6 +437,25 @@ async function ensureManaPoolCatalog(forceRefresh = false) {
   return inflightCatalogPromise;
 }
 
+async function ensureManaPoolCatalog(forceRefresh = false) {
+  await hydrateCatalogFromStorage();
+
+  const hasItems = catalogState.items.length > 0;
+  const isFresh = hasItems && Date.now() - catalogState.fetchedAt < MP_CACHE_TTL_MS;
+
+  if (isFresh && !forceRefresh) {
+    return catalogState;
+  }
+
+  if (hasItems && !forceRefresh) {
+    // Stale-while-revalidate: serve cached catalog immediately and refresh asynchronously
+    startManaPoolCatalogFetch(false).catch(() => {});
+    return catalogState;
+  }
+
+  return startManaPoolCatalogFetch(forceRefresh);
+}
+
 function normalizeManaPoolItem(item) {
   if (!item) return null;
   return {
@@ -341,6 +511,7 @@ async function fetchTcgplayerDetails(productId, forceRefresh = false) {
     const raw = await res.json();
     const normalized = normalizeTcgplayerDetails(raw);
     tcgCache.set(productId, normalized);
+    scheduleSessionPersist();
     return normalized;
   });
 }
@@ -371,6 +542,7 @@ async function fetchManaPoolRecentSales(sealedMtgjsonId, forceRefresh = false) {
       }
       const normalized = normalizeManaPoolRecentSales(await res.json());
       mpSalesCache.set(sealedMtgjsonId, normalized);
+      scheduleSessionPersist();
       return normalized;
     } catch {
       return null;
@@ -396,11 +568,12 @@ async function fetchManaPoolDepth(slug, forceRefresh = false) {
         return { depth: null, sealedMtgjsonId: null, sellerInventory: null };
       }
       const text = await res.text();
-      const { depth, sealedMtgjsonId } = parseManaPoolPageData(text);
-      const sellerInventory = extractManaPoolSellerInventory(text, depth, sealedMtgjsonId);
+      const { depth, sealedMtgjsonId, session } = parseManaPoolPageData(text);
+      const sellerInventory = extractManaPoolSellerInventory(session, depth, sealedMtgjsonId);
       const payload = { depth, sealedMtgjsonId, sellerInventory };
       if (depth || sealedMtgjsonId || sellerInventory) {
         mpDepthCache.set(slug, payload);
+        scheduleSessionPersist();
       }
       return payload;
     } catch {
@@ -420,13 +593,21 @@ async function fetchManaPoolDepthAndSales(slug, forceRefresh = false) {
 
 async function fetchTcgplayerSellerInventory(productId, forceRefresh = false) {
   if (!productId) return null;
-  if (!forceRefresh) {
+  const manageUrl = buildTcgplayerManageUrl(productId);
+  if (forceRefresh) {
+    if (tcgSignedOutUntil > 0) {
+      tcgSignedOutUntil = 0;
+      scheduleSessionPersist();
+    }
+  } else {
+    if (Date.now() < tcgSignedOutUntil) {
+      return { status: 'signed_out', manageUrl };
+    }
     const cached = tcgInventoryCache.get(productId);
     if (cached !== undefined) return cached;
   }
 
   return dedupeInflight(inflightRequests.tcgInventory, productId, async () => {
-    const manageUrl = buildTcgplayerManageUrl(productId);
     try {
       const res = await fetchWithTimeout(manageUrl, {
         credentials: 'include',
@@ -439,7 +620,9 @@ async function fetchTcgplayerSellerInventory(productId, forceRefresh = false) {
         /\/(?:login|signin|account\/logon)/i.test(res.url || '')
       ) {
         const data = { status: 'signed_out', manageUrl };
+        tcgSignedOutUntil = Date.now() + TCG_SIGNED_OUT_TTL_MS;
         tcgInventoryCache.set(productId, data);
+        scheduleSessionPersist();
         return data;
       }
 
@@ -450,7 +633,13 @@ async function fetchTcgplayerSellerInventory(productId, forceRefresh = false) {
       const html = await res.text();
       const data = parseTcgplayerManageHtml(html, productId);
       if (data && data.status !== 'error') {
+        if (data.status === 'signed_out') {
+          tcgSignedOutUntil = Date.now() + TCG_SIGNED_OUT_TTL_MS;
+        } else {
+          tcgSignedOutUntil = 0;
+        }
         tcgInventoryCache.set(productId, data);
+        scheduleSessionPersist();
       }
       return data;
     } catch {
@@ -485,6 +674,7 @@ async function fetchTcgplayerListings(productId, forceRefresh = false) {
       if (!res.ok) return { loaded: false, data: null };
       const data = normalizeTcgplayerListings(await res.json());
       tcgListingsCache.set(productId, data);
+      scheduleSessionPersist();
       return { loaded: true, data };
     } catch {
       return { loaded: false, data: null };
@@ -517,6 +707,7 @@ async function fetchTcgplayerLatestSales(productId, forceRefresh = false) {
       if (!res.ok) return null;
       const data = normalizeTcgplayerLatestSales(await res.json());
       tcgSalesCache.set(productId, data);
+      scheduleSessionPersist();
       return data;
     } catch {
       return null;
@@ -526,6 +717,7 @@ async function fetchTcgplayerLatestSales(productId, forceRefresh = false) {
 
 async function fetchTcgplayerDepth(productId, forceRefresh = false) {
   if (!productId) return { listings: null, listingsLoaded: false, latestSales: null };
+  await ensureSessionHydrated();
 
   const [listingsRes, salesRes] = await Promise.allSettled([
     fetchTcgplayerListings(productId, forceRefresh),
@@ -562,6 +754,7 @@ async function fetchTcgplayerHistory(productId, windowKey = '1M', forceRefresh =
       if (!res.ok) return null;
       const data = normalizeTcgplayerPriceHistory(await res.json(), winKey);
       tcgHistoryCache.set(cacheKey, data);
+      scheduleSessionPersist();
       return data;
     } catch {
       return null;
@@ -618,6 +811,7 @@ async function fetchManaPoolHistory(sealedMtgjsonId, windowKey = '1M', forceRefr
       if (!Array.isArray(rows)) return null;
       const isTruncated = rows.length >= limit;
       mpRawHistoryCache.set(fetchCacheKey, { rows, isTruncated });
+      scheduleSessionPersist();
       return normalizeManaPoolPriceHistory(rows, winKey, { isTruncated });
     } catch {
       return null;
@@ -631,6 +825,7 @@ async function getPriceHistory({
   windowKey = '1M',
   forceRefresh = false,
 } = {}) {
+  await ensureSessionHydrated();
   const winKey = resolveHistoryWindowKey(windowKey);
   const [tcgRes, mpRes] = await Promise.allSettled([
     tcgplayerId ? fetchTcgplayerHistory(tcgplayerId, winKey, forceRefresh) : Promise.resolve(null),
@@ -648,6 +843,7 @@ async function getPriceHistory({
 }
 
 async function getComparison(url, forceRefresh = false) {
+  await ensureSessionHydrated();
   const parsed = parseProductUrl(url);
   if (!parsed.site) {
     return { status: 'unsupported_page', url };
@@ -839,21 +1035,28 @@ let ebayTokenState = {
 
 let ckCatalogState = {
   fetchedAt: 0,
+  etag: null,
   meta: null,
   data: [],
+  index: null,
 };
 let inflightCkCatalogPromise = null;
 
 async function getSourcingSettings() {
+  if (sourcingSettingsCache) {
+    return sourcingSettingsCache;
+  }
   try {
     const stored = await chrome.storage.local.get(SOURCING_SETTINGS_KEY);
     const savedObj = stored?.[SOURCING_SETTINGS_KEY];
-    return {
+    const resolved = {
       stores: mergeStoreSettings(savedObj?.stores),
       ebay: mergeEbaySettings(savedObj?.ebay),
       serpapi: mergeSerpApiSettings(savedObj?.serpapi),
       direct: mergeDirectPortalSettings(savedObj?.direct),
     };
+    sourcingSettingsCache = resolved;
+    return resolved;
   } catch {
     return {
       stores: mergeStoreSettings(DEFAULT_SHOPIFY_STORES),
@@ -883,20 +1086,23 @@ async function saveSourcingSettings(payload) {
     nextDirect = mergeDirectPortalSettings(payload?.direct ?? existing.direct);
   }
 
+  const nextSettings = {
+    stores: nextStores,
+    ebay: nextEbay,
+    serpapi: nextSerpApi,
+    direct: nextDirect,
+  };
   await chrome.storage.local.set({
-    [SOURCING_SETTINGS_KEY]: {
-      stores: nextStores,
-      ebay: nextEbay,
-      serpapi: nextSerpApi,
-      direct: nextDirect,
-    },
+    [SOURCING_SETTINGS_KEY]: nextSettings,
     [SERPAPI_CACHE_KEY]: {},
   });
+  sourcingSettingsCache = nextSettings;
   if (ebayTokenState.clientId && ebayTokenState.clientId !== nextEbay.clientId) {
     ebayTokenState = { clientId: null, accessToken: null, expiresAt: 0 };
   }
   sourcingCache.clear();
-  return { stores: nextStores, ebay: nextEbay, serpapi: nextSerpApi, direct: nextDirect };
+  scheduleSessionPersist();
+  return nextSettings;
 }
 
 async function getEbayAccessToken(ebayConfig) {
@@ -904,6 +1110,8 @@ async function getEbayAccessToken(ebayConfig) {
   if (!clientId || !clientSecret) {
     throw new Error('Missing eBay credentials');
   }
+
+  await ensureSessionHydrated();
 
   if (
     ebayTokenState.clientId === clientId &&
@@ -945,6 +1153,7 @@ async function getEbayAccessToken(ebayConfig) {
     accessToken,
     expiresAt: Date.now() + expiresInSec * 1000,
   };
+  scheduleSessionPersist();
   return accessToken;
 }
 
@@ -1132,45 +1341,37 @@ async function fetchSerpApiOffers(serpConfig, productName) {
   }
 }
 
-async function ensureCardKingdomCatalog(forceRefresh = false) {
-  if (ckCatalogState.data.length === 0) {
-    try {
-      const stored = await chrome.storage.local.get(CK_CACHE_KEY);
-      const cached = stored?.[CK_CACHE_KEY];
-      if (cached && Array.isArray(cached.data) && cached.data.length > 0) {
-        ckCatalogState = {
-          fetchedAt: cached.fetchedAt || 0,
-          meta: cached.meta || null,
-          data: cached.data,
-        };
-      }
-    } catch {
-      // Ignore storage read error
-    }
-  }
-
-  const isFresh =
-    ckCatalogState.data.length > 0 &&
-    Date.now() - ckCatalogState.fetchedAt < CK_CACHE_TTL_MS;
-
-  if (isFresh && !forceRefresh) {
-    return ckCatalogState;
-  }
-
+function startCardKingdomCatalogFetch(forceRefresh = false) {
   if (inflightCkCatalogPromise) {
     return inflightCkCatalogPromise;
   }
 
   inflightCkCatalogPromise = (async () => {
     try {
+      const headers = { Accept: 'application/json' };
+      if (!forceRefresh && ckCatalogState.etag) {
+        headers['If-None-Match'] = ckCatalogState.etag;
+      }
       const signal =
         typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function'
           ? AbortSignal.timeout(SHOPIFY_FETCH_TIMEOUT_MS)
           : undefined;
       const res = await fetchWithTimeout(CK_SEALED_URL, {
-        headers: { Accept: 'application/json' },
+        headers,
         ...(signal ? { signal } : {}),
       });
+      if (res.status === 304 && ckCatalogState.data.length > 0) {
+        ckCatalogState.fetchedAt = Date.now();
+        await chrome.storage.local.set({
+          [CK_CACHE_KEY]: {
+            fetchedAt: ckCatalogState.fetchedAt,
+            etag: ckCatalogState.etag,
+            meta: ckCatalogState.meta,
+            data: ckCatalogState.data,
+          },
+        });
+        return ckCatalogState;
+      }
       if (!res.ok) {
         return ckCatalogState;
       }
@@ -1178,12 +1379,13 @@ async function ensureCardKingdomCatalog(forceRefresh = false) {
       const data = Array.isArray(payload?.data) ? payload.data : [];
       if (data.length > 0) {
         const fetchedAt = Date.now();
-        ckCatalogState = {
-          fetchedAt,
-          meta: payload?.meta || null,
-          data,
-        };
-        await chrome.storage.local.set({ [CK_CACHE_KEY]: ckCatalogState });
+        const etag = res.headers.get('etag') || null;
+        const meta = payload?.meta || null;
+        const index = buildCardKingdomCatalogIndex({ meta, data });
+        ckCatalogState = { fetchedAt, etag, meta, data, index };
+        await chrome.storage.local.set({
+          [CK_CACHE_KEY]: { fetchedAt, etag, meta, data },
+        });
       }
       return ckCatalogState;
     } catch {
@@ -1194,6 +1396,42 @@ async function ensureCardKingdomCatalog(forceRefresh = false) {
   })();
 
   return inflightCkCatalogPromise;
+}
+
+async function ensureCardKingdomCatalog(forceRefresh = false) {
+  if (ckCatalogState.data.length === 0) {
+    try {
+      const stored = await chrome.storage.local.get(CK_CACHE_KEY);
+      const cached = stored?.[CK_CACHE_KEY];
+      if (cached && Array.isArray(cached.data) && cached.data.length > 0) {
+        const meta = cached.meta || null;
+        ckCatalogState = {
+          fetchedAt: cached.fetchedAt || 0,
+          etag: cached.etag || null,
+          meta,
+          data: cached.data,
+          index: buildCardKingdomCatalogIndex({ meta, data: cached.data }),
+        };
+      }
+    } catch {
+      // Ignore storage read error
+    }
+  }
+
+  const hasData = ckCatalogState.data.length > 0;
+  const isFresh = hasData && Date.now() - ckCatalogState.fetchedAt < CK_CACHE_TTL_MS;
+
+  if (isFresh && !forceRefresh) {
+    return ckCatalogState;
+  }
+
+  if (hasData && !forceRefresh) {
+    // Stale-while-revalidate: serve cached CK catalog immediately and refresh asynchronously
+    startCardKingdomCatalogFetch(false).catch(() => {});
+    return ckCatalogState;
+  }
+
+  return startCardKingdomCatalogFetch(forceRefresh);
 }
 
 async function fetchCardKingdomOffers(portalConfig, productName, forceRefresh = false) {
@@ -1251,6 +1489,7 @@ async function getSourcingOffers({
   forceRefresh = false,
   runSerpApi = false,
 } = {}) {
+  await ensureSessionHydrated();
   const cleanName = typeof productName === 'string' ? productName.trim() : '';
   if (!cleanName) {
     return {
@@ -1335,6 +1574,7 @@ async function getSourcingOffers({
         fetchedAt: Date.now(),
       };
       sourcingCache.set(cacheKey, result);
+      scheduleSessionPersist();
       return result;
     });
   }
@@ -1467,6 +1707,8 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
 }
 
 function notifyActiveTabChanged(url, windowId = null) {
+  const winKey = windowId ?? '__default__';
+  lastNotifiedByWindow.set(winKey, urlIdentity(url));
   chrome.runtime
     .sendMessage({ type: 'ACTIVE_TAB_CHANGED', url: url || '', windowId: windowId ?? null })
     .catch(() => {
@@ -1489,12 +1731,21 @@ if (typeof chrome !== 'undefined' && chrome?.tabs?.onUpdated) {
   chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
     if (!tab?.active) return;
     if (changeInfo.url || changeInfo.status === 'complete') {
-      notifyActiveTabChanged(changeInfo.url ?? tab.url ?? '', tab.windowId ?? null);
+      const nextUrl = changeInfo.url ?? tab.url ?? '';
+      const winKey = tab.windowId ?? '__default__';
+      if (!changeInfo.url && changeInfo.status === 'complete' && lastNotifiedByWindow.get(winKey) === urlIdentity(nextUrl)) {
+        return;
+      }
+      notifyActiveTabChanged(nextUrl, tab.windowId ?? null);
     }
   });
 }
 
-function resetCachesForTesting() {
+function resetMemoryCachesOnlyForTesting() {
+  if (sessionPersistTimer != null) {
+    clearTimeout(sessionPersistTimer);
+    sessionPersistTimer = null;
+  }
   catalogState = {
     fetchedAt: 0,
     asOf: null,
@@ -1506,8 +1757,10 @@ function resetCachesForTesting() {
   inflightCatalogPromise = null;
   ckCatalogState = {
     fetchedAt: 0,
+    etag: null,
     meta: null,
     data: [],
+    index: null,
   };
   inflightCkCatalogPromise = null;
   tcgCache.clear();
@@ -1520,6 +1773,12 @@ function resetCachesForTesting() {
   mpRawHistoryCache.clear();
   sourcingCache.clear();
   ebayTokenState = { clientId: null, accessToken: null, expiresAt: 0 };
+  tcgSignedOutUntil = 0;
+  sourcingSettingsCache = null;
+  sessionHydrated = false;
+  sessionHydrationPromise = null;
+  sessionPersistPromise = null;
+  lastNotifiedByWindow.clear();
   inflightRequests.tcgDetails.clear();
   inflightRequests.tcgListings.clear();
   inflightRequests.tcgSales.clear();
@@ -1531,10 +1790,25 @@ function resetCachesForTesting() {
   inflightRequests.sourcing.clear();
 }
 
+function resetCachesForTesting() {
+  resetMemoryCachesOnlyForTesting();
+  if (hasSessionStorage() && typeof chrome.storage.session.remove === 'function') {
+    chrome.storage.session.remove(SESSION_CACHE_KEY)?.catch?.(() => {});
+  }
+}
+
+async function flushBackgroundRefreshesForTesting() {
+  await Promise.allSettled([
+    inflightCatalogPromise || Promise.resolve(),
+    inflightCkCatalogPromise || Promise.resolve(),
+  ]);
+}
+
 export {
   TtlCache,
   rebuildIndexes,
   ensureManaPoolCatalog,
+  ensureCardKingdomCatalog,
   fetchTcgplayerDepth,
   getPriceHistory,
   getComparison,
@@ -1542,4 +1816,7 @@ export {
   getSourcingSettings,
   saveSourcingSettings,
   resetCachesForTesting,
+  resetMemoryCachesOnlyForTesting,
+  flushSessionPersistForTesting,
+  flushBackgroundRefreshesForTesting,
 };
