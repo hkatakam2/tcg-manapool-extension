@@ -3,7 +3,7 @@
   "name": "TCG ↔ Mana Pool Sealed Companion",
   "version": "0.2.0",
   "description": "View MTG sealed product prices, market depth, and recent sales on the other marketplace (TCGplayer ↔ Mana Pool) in a browser side panel.",
-  "permissions": ["sidePanel", "tabs", "storage"],
+  "permissions": ["sidePanel", "tabs", "storage", "alarms"],
   "host_permissions": [
     "https://manapool.com/*",
     "https://sb-api.manapool.com/*",
@@ -13,6 +13,13 @@
     "https://infinite-api.tcgplayer.com/*",
     "https://store.tcgplayer.com/*",
     "https://*/*"
+  ],
+  "content_scripts": [
+    {
+      "matches": ["https://www.tcgplayer.com/*", "https://manapool.com/*"],
+      "js": ["content-prefetch.js"],
+      "run_at": "document_idle"
+    }
   ],
   "background": {
     "service_worker": "background.js",

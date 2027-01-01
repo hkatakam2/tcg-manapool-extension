@@ -69,6 +69,8 @@ const SESSION_CACHE_KEY = 'hotSessionCache';
 const SESSION_MAX_ENTRIES = 25;
 const TCG_SIGNED_OUT_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const SESSION_PERSIST_DEBOUNCE_MS = 25;
+const CATALOG_PREWARM_ALARM = 'prewarm-catalogs';
+const CATALOG_PREWARM_PERIOD_MINUTES = 10;
 
 class TtlCache {
   constructor(ttlMs, maxEntries = DEFAULT_CACHE_MAX_ENTRIES) {
@@ -404,10 +406,45 @@ function configureSidePanel() {
   }
 }
 
+function scheduleCatalogPrewarmAlarm() {
+  if (typeof chrome !== 'undefined' && chrome?.alarms?.create) {
+    try {
+      chrome.alarms.create(CATALOG_PREWARM_ALARM, {
+        periodInMinutes: CATALOG_PREWARM_PERIOD_MINUTES,
+      });
+    } catch {
+      // Ignore environments where alarms API is unavailable
+    }
+  }
+}
+
+async function prewarmCatalogs({ force = false } = {}) {
+  await Promise.allSettled([
+    ensureManaPoolCatalog(force),
+    ensureCardKingdomCatalog(force),
+  ]);
+}
+
+if (typeof chrome !== 'undefined' && chrome?.alarms?.onAlarm?.addListener) {
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm?.name === CATALOG_PREWARM_ALARM) {
+      prewarmCatalogs({ force: false }).catch(() => {});
+    }
+  });
+}
+
 if (typeof chrome !== 'undefined' && chrome?.runtime?.onInstalled) {
   configureSidePanel();
-  chrome.runtime.onInstalled.addListener(configureSidePanel);
-  chrome.runtime.onStartup?.addListener(configureSidePanel);
+  scheduleCatalogPrewarmAlarm();
+  chrome.runtime.onInstalled.addListener(() => {
+    configureSidePanel();
+    scheduleCatalogPrewarmAlarm();
+  });
+  chrome.runtime.onStartup?.addListener(() => {
+    configureSidePanel();
+    scheduleCatalogPrewarmAlarm();
+    prewarmCatalogs({ force: false }).catch(() => {});
+  });
 }
 
 function isEnglishItem(item) {
@@ -1231,6 +1268,469 @@ async function getComparison(url, forceRefresh = false, options = {}) {
   return getComparisonInternal(parsed, forceRefresh, options);
 }
 
+function safePostPortMessage(port, msg) {
+  if (!port || typeof port.postMessage !== 'function') return false;
+  try {
+    port.postMessage(msg);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function streamComparison(url, forceRefresh = false, { port, requestId = null, prefetchPhase2 = true } = {}) {
+  await ensureSessionHydrated();
+  const parsed = parseProductUrl(url);
+  if (!parsed.site) {
+    safePostPortMessage(port, {
+      type: 'COMPARISON_STAGE',
+      requestId,
+      stage: 'complete',
+      result: { status: 'unsupported_page', url },
+    });
+    return;
+  }
+
+  let aborted = false;
+  let stage1Sent = false;
+  let stage2Sent = false;
+
+  const postStage = (stage, extra = {}) => {
+    if (aborted) return false;
+    return safePostPortMessage(port, {
+      type: 'COMPARISON_STAGE',
+      requestId,
+      stage,
+      ...extra,
+    });
+  };
+
+  if (parsed.site === 'tcgplayer') {
+    let tcgError = null;
+    let catalogError = null;
+    let warmedSourcingName = null;
+    let mpData = null;
+    let catalog = catalogState;
+    let tcgData = null;
+    let tcgDataResolved = false;
+
+    const cachedInv = getCachedTcgplayerSellerInventory(parsed.tcgplayerId, forceRefresh);
+
+    const buildTcgStage1 = () => ({
+      status: mpData ? 'ok' : 'mp_missing',
+      sourceSite: 'tcgplayer',
+      productName: tcgData?.name || mpData?.name || `Product #${parsed.tcgplayerId}`,
+      setCode: tcgData?.setCode || mpData?.setCode || null,
+      setName: tcgData?.setName || null,
+      tcgplayer: tcgData,
+      manapool: mpData,
+      manapoolDepth: null,
+      manapoolSales: null,
+      manapoolSealedId: null,
+      tcgplayerDepth: null,
+      sellerInventory: {
+        tcgplayer: cachedInv,
+        manapool: null,
+      },
+      depthPending: true,
+      tcgInventoryPending: Boolean(parsed.tcgplayerId && !cachedInv),
+      tcgError,
+      fallbackUrls: {
+        manapool: tcgData?.name
+          ? `https://manapool.com/browse_sealed?search=${encodeURIComponent(tcgData.name)}`
+          : 'https://manapool.com/browse_sealed',
+      },
+      catalogAsOf: catalog.asOf,
+      fetchedAt: Date.now(),
+    });
+
+    if (prefetchPhase2) {
+      fetchTcgplayerHistory(parsed.tcgplayerId, '1M', forceRefresh).catch(() => null);
+    }
+
+    const tcgDetailsPromise = fetchTcgplayerDetails(parsed.tcgplayerId, forceRefresh)
+      .then((data) => {
+        tcgData = data;
+        tcgDataResolved = true;
+        if (data && data.sealed === false) {
+          postStage('complete', {
+            result: {
+              status: 'not_sealed',
+              sourceSite: 'tcgplayer',
+              tcgplayer: data,
+              manapool: null,
+              manapoolDepth: null,
+              manapoolSales: null,
+              tcgplayerDepth: null,
+              sellerInventory: null,
+              depthPending: false,
+              tcgInventoryPending: false,
+              fetchedAt: Date.now(),
+            },
+          });
+          aborted = true;
+          return data;
+        }
+        if (prefetchPhase2 && data && data.sealed !== false && data.name && !warmedSourcingName) {
+          warmedSourcingName = data.name;
+          warmSourcingForProduct(data.name, forceRefresh);
+        }
+        if (!stage2Sent && data) {
+          stage1Sent = true;
+          postStage(1, { result: buildTcgStage1() });
+        }
+        return data;
+      })
+      .catch((err) => {
+        tcgDataResolved = true;
+        tcgError = err?.message || 'Failed to fetch TCGplayer details';
+        return null;
+      });
+
+    const tcgDepthPromise = fetchTcgplayerDepth(parsed.tcgplayerId, forceRefresh).catch(() => null);
+
+    const mpBundlePromise = ensureManaPoolCatalog(forceRefresh)
+      .catch((err) => {
+        catalogError = err;
+        return catalogState;
+      })
+      .then(async (cat) => {
+        catalog = cat;
+        const mpRaw = cat.byTcgId.get(parsed.tcgplayerId) || null;
+        mpData = normalizeManaPoolItem(mpRaw);
+        if (mpData && !aborted && !stage2Sent) {
+          stage1Sent = true;
+          postStage(1, { result: buildTcgStage1() });
+        }
+        if (prefetchPhase2 && mpData?.name && !warmedSourcingName) {
+          warmedSourcingName = mpData.name;
+          warmSourcingForProduct(mpData.name, forceRefresh);
+        }
+        const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : null;
+        const mpExtra = mpSlug
+          ? await fetchManaPoolDepthAndSales(mpSlug, forceRefresh, { prefetchHistory: prefetchPhase2 })
+          : { depth: null, recentSales: null, sellerInventory: null, sealedMtgjsonId: null };
+        return { catalog: cat, mpData, mpExtra };
+      });
+
+    // Stage 3 runs in parallel so inventory hydrates as soon as ready
+    let stage3Promise = null;
+    if (parsed.tcgplayerId && !cachedInv) {
+      stage3Promise = fetchTcgplayerSellerInventory(parsed.tcgplayerId, forceRefresh)
+        .then((inv) => {
+          if (!aborted && stage2Sent) {
+            postStage(3, { tcgInventory: inv ?? null });
+          }
+          return inv ?? null;
+        })
+        .catch(() => {
+          if (!aborted && stage2Sent) {
+            postStage(3, { tcgInventory: null });
+          }
+          return null;
+        });
+    }
+
+    const [, tcgDepthRes, mpBundle] = await Promise.all([
+      tcgDetailsPromise,
+      tcgDepthPromise,
+      mpBundlePromise,
+    ]);
+
+    if (aborted) return;
+
+    const { mpExtra } = mpBundle;
+    const hasTcgDepth = Boolean(tcgDepthRes?.listingsLoaded || tcgDepthRes?.latestSales);
+    const hasMpData = Boolean(mpData || mpExtra.depth || mpExtra.recentSales);
+
+    if (!tcgData && !hasTcgDepth && !hasMpData) {
+      postStage('error', { error: tcgError || catalogError?.message || 'Failed to load price data' });
+      return;
+    }
+
+    const mpFallbackSearchUrl = tcgData?.name
+      ? `https://manapool.com/browse_sealed?search=${encodeURIComponent(tcgData.name)}`
+      : 'https://manapool.com/browse_sealed';
+
+    const stage2Result = {
+      status: mpData ? 'ok' : 'mp_missing',
+      sourceSite: 'tcgplayer',
+      productName: tcgData?.name || mpData?.name || `Product #${parsed.tcgplayerId}`,
+      setCode: tcgData?.setCode || mpData?.setCode || null,
+      setName: tcgData?.setName || null,
+      tcgplayer: tcgData,
+      manapool: mpData,
+      manapoolDepth: mpExtra.depth,
+      manapoolSales: mpExtra.recentSales,
+      manapoolSealedId: mpExtra.sealedMtgjsonId ?? mpExtra.depth?.sealedMtgjsonId ?? null,
+      tcgplayerDepth: tcgDepthRes,
+      sellerInventory: {
+        tcgplayer: cachedInv,
+        manapool: mpExtra.sellerInventory ?? null,
+      },
+      depthPending: false,
+      tcgInventoryPending: Boolean(parsed.tcgplayerId && !cachedInv),
+      tcgError,
+      fallbackUrls: {
+        manapool: mpFallbackSearchUrl,
+      },
+      catalogAsOf: catalog.asOf,
+      fetchedAt: Date.now(),
+    };
+
+    stage2Sent = true;
+    postStage(2, { result: stage2Result });
+
+    if (stage3Promise) {
+      const inv = await stage3Promise;
+      if (!aborted) {
+        postStage(3, { tcgInventory: inv });
+      }
+    }
+    void stage1Sent;
+    void tcgDataResolved;
+    return;
+  }
+
+  // parsed.site === 'manapool'
+  const initialMpExtraPromise = fetchManaPoolDepthAndSales(parsed.slug, forceRefresh, {
+    prefetchHistory: prefetchPhase2,
+  });
+
+  const catalog = await ensureManaPoolCatalog(forceRefresh);
+  const mpRaw = catalog.bySlug.get(parsed.slug) || null;
+
+  if (!mpRaw) {
+    const mpExtra = await initialMpExtraPromise;
+    postStage('complete', {
+      result: {
+        status: 'mp_not_in_export',
+        sourceSite: 'manapool',
+        slug: parsed.slug,
+        manapool: { url: parsed.canonicalUrl },
+        manapoolDepth: mpExtra.depth,
+        manapoolSales: mpExtra.recentSales,
+        manapoolSealedId: mpExtra.sealedMtgjsonId ?? mpExtra.depth?.sealedMtgjsonId ?? null,
+        tcgplayer: null,
+        tcgplayerDepth: null,
+        sellerInventory: {
+          tcgplayer: null,
+          manapool: mpExtra.sellerInventory ?? null,
+        },
+        depthPending: false,
+        tcgInventoryPending: false,
+        fallbackUrls: {
+          tcgplayer: buildTcgSearchUrlFromSlug(parsed.slug),
+        },
+        catalogAsOf: catalog.asOf,
+        fetchedAt: Date.now(),
+      },
+    });
+    return;
+  }
+
+  const mpData = normalizeManaPoolItem(mpRaw);
+  const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : parsed.slug;
+  const cachedInv = mpData.tcgplayerId
+    ? getCachedTcgplayerSellerInventory(mpData.tcgplayerId, forceRefresh)
+    : null;
+
+  let tcgData = null;
+  let tcgError = null;
+
+  const buildMpStage1 = () => ({
+    status: tcgData ? 'ok' : mpData.tcgplayerId ? 'ok' : 'tcg_missing',
+    sourceSite: 'manapool',
+    productName: tcgData?.name || mpData.name || parsed.slug,
+    setCode: mpData.setCode || tcgData?.setCode || null,
+    setName: tcgData?.setName || null,
+    tcgplayer: tcgData,
+    manapool: mpData,
+    manapoolDepth: null,
+    manapoolSales: null,
+    manapoolSealedId: null,
+    tcgplayerDepth: null,
+    sellerInventory: {
+      tcgplayer: cachedInv,
+      manapool: null,
+    },
+    depthPending: true,
+    tcgInventoryPending: Boolean(mpData.tcgplayerId && !cachedInv),
+    tcgError,
+    fallbackUrls: {
+      tcgplayer: mpData.tcgplayerId
+        ? `https://www.tcgplayer.com/product/${mpData.tcgplayerId}`
+        : buildTcgSearchUrlFromSlug(parsed.slug),
+    },
+    catalogAsOf: catalog.asOf,
+    fetchedAt: Date.now(),
+  });
+
+  // Emit Stage 1 immediately with cached Mana Pool catalog entry
+  stage1Sent = true;
+  postStage(1, { result: buildMpStage1() });
+
+  if (prefetchPhase2) {
+    if (mpData.name) {
+      warmSourcingForProduct(mpData.name, forceRefresh);
+    }
+    if (mpData.tcgplayerId) {
+      fetchTcgplayerHistory(mpData.tcgplayerId, '1M', forceRefresh).catch(() => null);
+    }
+  }
+
+  let stage3Sent = false;
+  let stage3Promise = null;
+  if (mpData.tcgplayerId && !cachedInv) {
+    stage3Promise = fetchTcgplayerSellerInventory(mpData.tcgplayerId, forceRefresh)
+      .then((inv) => {
+        if (!aborted && stage2Sent && !stage3Sent) {
+          stage3Sent = true;
+          postStage(3, { tcgInventory: inv ?? null });
+        }
+        return inv ?? null;
+      })
+      .catch(() => {
+        if (!aborted && stage2Sent && !stage3Sent) {
+          stage3Sent = true;
+          postStage(3, { tcgInventory: null });
+        }
+        return null;
+      });
+  }
+
+  const mpExtraPromise =
+    mpSlug === parsed.slug
+      ? initialMpExtraPromise
+      : mpSlug
+        ? fetchManaPoolDepthAndSales(mpSlug, forceRefresh, { prefetchHistory: prefetchPhase2 })
+        : Promise.resolve({ depth: null, recentSales: null, sellerInventory: null, sealedMtgjsonId: null });
+
+  const detailsPromise = mpData.tcgplayerId
+    ? fetchTcgplayerDetails(mpData.tcgplayerId, forceRefresh)
+        .then((data) => {
+          tcgData = data;
+          if (!stage2Sent && data) {
+            postStage(1, { result: buildMpStage1() });
+          }
+          return data;
+        })
+        .catch((err) => {
+          tcgError = err?.message || 'Failed to fetch TCGplayer details';
+          return null;
+        })
+    : Promise.resolve(null);
+
+  const depthPromise = mpData.tcgplayerId
+    ? fetchTcgplayerDepth(mpData.tcgplayerId, forceRefresh).catch(() => null)
+    : Promise.resolve(null);
+
+  const [mpExtraRes, , depthRes] = await Promise.allSettled([
+    mpExtraPromise,
+    detailsPromise,
+    depthPromise,
+  ]);
+
+  const mpDepth = mpExtraRes.status === 'fulfilled' ? (mpExtraRes.value?.depth ?? null) : null;
+  const mpSales = mpExtraRes.status === 'fulfilled' ? (mpExtraRes.value?.recentSales ?? null) : null;
+  const mpInv = mpExtraRes.status === 'fulfilled' ? (mpExtraRes.value?.sellerInventory ?? null) : null;
+  const mpSealedId = mpExtraRes.status === 'fulfilled'
+    ? (mpExtraRes.value?.sealedMtgjsonId ?? mpDepth?.sealedMtgjsonId ?? null)
+    : null;
+  const tcgDepth = depthRes.status === 'fulfilled' ? depthRes.value : null;
+
+  const stage2Result = {
+    status: tcgData ? 'ok' : 'tcg_missing',
+    sourceSite: 'manapool',
+    productName: tcgData?.name || mpData.name || parsed.slug,
+    setCode: mpData.setCode || tcgData?.setCode || null,
+    setName: tcgData?.setName || null,
+    tcgplayer: tcgData,
+    manapool: mpData,
+    manapoolDepth: mpDepth,
+    manapoolSales: mpSales,
+    manapoolSealedId: mpSealedId,
+    tcgplayerDepth: tcgDepth,
+    sellerInventory: {
+      tcgplayer: cachedInv,
+      manapool: mpInv,
+    },
+    depthPending: false,
+    tcgInventoryPending: Boolean(mpData.tcgplayerId && !cachedInv),
+    tcgError,
+    fallbackUrls: {
+      tcgplayer: mpData.tcgplayerId
+        ? `https://www.tcgplayer.com/product/${mpData.tcgplayerId}`
+        : buildTcgSearchUrlFromSlug(parsed.slug),
+    },
+    catalogAsOf: catalog.asOf,
+    fetchedAt: Date.now(),
+  };
+
+  stage2Sent = true;
+  postStage(2, { result: stage2Result });
+
+  if (stage3Promise) {
+    const inv = await stage3Promise;
+    if (!aborted && !stage3Sent) {
+      stage3Sent = true;
+      postStage(3, { tcgInventory: inv });
+    }
+  }
+  void stage1Sent;
+}
+
+// Lightweight hover-to-prefetch: warms core details + depth ONLY.
+// Strictly NEVER triggers sourcing (18 stores), SerpApi, seller inventory, or history.
+async function prefetchProductCore(url) {
+  await ensureSessionHydrated();
+  const parsed = parseProductUrl(url);
+  if (!parsed.site) {
+    return { skipped: true };
+  }
+
+  if (parsed.site === 'tcgplayer') {
+    const mpPromise = ensureManaPoolCatalog(false)
+      .then(async (catalog) => {
+        const mpRaw = catalog.byTcgId.get(parsed.tcgplayerId) || null;
+        const mpData = normalizeManaPoolItem(mpRaw);
+        const mpSlug = mpData?.url ? normalizeMpSlug(mpData.url) : null;
+        if (mpSlug) {
+          await fetchManaPoolDepthAndSales(mpSlug, false, { prefetchHistory: false }).catch(() => null);
+        }
+      })
+      .catch(() => null);
+
+    await Promise.allSettled([
+      fetchTcgplayerDetails(parsed.tcgplayerId, false).catch(() => null),
+      fetchTcgplayerDepth(parsed.tcgplayerId, false).catch(() => null),
+      mpPromise,
+    ]);
+    return { prefetched: true, site: 'tcgplayer' };
+  }
+
+  // parsed.site === 'manapool'
+  const mpExtraPromise = fetchManaPoolDepthAndSales(parsed.slug, false, {
+    prefetchHistory: false,
+  }).catch(() => null);
+
+  const catPromise = ensureManaPoolCatalog(false)
+    .then(async (catalog) => {
+      const mpRaw = catalog.bySlug.get(parsed.slug) || null;
+      const mpData = normalizeManaPoolItem(mpRaw);
+      if (mpData?.tcgplayerId) {
+        await Promise.allSettled([
+          fetchTcgplayerDetails(mpData.tcgplayerId, false).catch(() => null),
+          fetchTcgplayerDepth(mpData.tcgplayerId, false).catch(() => null),
+        ]);
+      }
+    })
+    .catch(() => null);
+
+  await Promise.allSettled([mpExtraPromise, catPromise]);
+  return { prefetched: true, site: 'manapool' };
+}
+
 let ebayTokenState = {
   clientId: null,
   accessToken: null,
@@ -1948,6 +2448,21 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onConnect) {
   chrome.runtime.onConnect.addListener((port) => {
     if (port?.name !== 'sidepanel') return;
     activeSidepanelPorts.add(port);
+    port.onMessage?.addListener((message) => {
+      if (message?.type !== 'STREAM_COMPARISON') return;
+      streamComparison(message.url, Boolean(message.forceRefresh), {
+        port,
+        requestId: message.requestId ?? null,
+        prefetchPhase2: message.prefetchPhase2 !== false,
+      }).catch((err) => {
+        safePostPortMessage(port, {
+          type: 'COMPARISON_STAGE',
+          requestId: message.requestId ?? null,
+          stage: 'error',
+          error: err?.message || 'Unexpected error',
+        });
+      });
+    });
     port.onDisconnect?.addListener(() => {
       activeSidepanelPorts.delete(port);
     });
@@ -1957,6 +2472,13 @@ if (typeof chrome !== 'undefined' && chrome?.runtime?.onConnect) {
 if (typeof chrome !== 'undefined' && chrome?.runtime?.onMessage) {
   chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
     if (!message) return false;
+
+    if (message.type === 'PREFETCH_PRODUCT') {
+      prefetchProductCore(message.url)
+        .then((result) => sendResponse({ ok: true, result }))
+        .catch(() => sendResponse({ ok: false }));
+      return true;
+    }
 
     if (message.type === 'GET_COMPARISON') {
       getComparison(message.url, Boolean(message.forceRefresh), {
@@ -2172,6 +2694,9 @@ export {
   getTcgplayerSellerInventory,
   getPriceHistory,
   getComparison,
+  streamComparison,
+  prewarmCatalogs,
+  prefetchProductCore,
   getSourcingOffers,
   getSourcingSettings,
   saveSourcingSettings,
