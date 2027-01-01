@@ -64,7 +64,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  padding: 6px 10px;
+  padding: 4px 8px;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
 }
@@ -72,7 +72,7 @@ html, body {
 .topbar-left {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
 }
 
@@ -86,7 +86,7 @@ html, body {
 
 .brand-title {
   font-weight: 700;
-  font-size: 12px;
+  font-size: 11.5px;
   white-space: nowrap;
 }
 
@@ -100,8 +100,8 @@ html, body {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 24px;
-  height: 24px;
+  width: 22px;
+  height: 22px;
   border: 1px solid var(--border);
   border-radius: 6px;
   background: var(--bg);
@@ -124,17 +124,24 @@ html, body {
 .pill {
   display: inline-flex;
   align-items: center;
-  padding: 1px 6px;
+  padding: 0.5px 5px;
   border-radius: 999px;
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 600;
   border: 1px solid var(--border);
   white-space: nowrap;
+  line-height: 1.35;
 }
 
 .pill-muted {
   background: var(--surface-alt);
   color: var(--text-muted);
+}
+
+.pill-success {
+  background: var(--success-bg);
+  color: var(--success);
+  border-color: var(--success-border);
 }
 
 .pill-warning {
@@ -152,6 +159,37 @@ html, body {
   gap: 6px;
 }
 
+.content:has(.ledger) {
+  padding: 0;
+  gap: 0;
+}
+
+.ledger {
+  display: flex;
+  flex-direction: column;
+  background: var(--surface);
+}
+
+.ledger-section {
+  display: flex;
+  flex-direction: column;
+}
+
+.ledger-sec-hdr {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 3px 8px;
+  background: var(--bg);
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+}
+
+.ledger-notice {
+  margin: 4px 8px;
+}
+
 .card {
   background: var(--surface);
   border: 1px solid var(--border);
@@ -163,7 +201,7 @@ html, body {
 }
 
 .section-title {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -171,37 +209,39 @@ html, body {
 }
 
 /* Product Bar */
-.product-bar {
+.ledger-product-bar {
+  display: flex;
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  padding: 6px 8px;
+  gap: 6px;
+  padding: 4px 8px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
 }
 
 .product-bar-main {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   min-width: 0;
   flex: 1;
 }
 
 .product-set {
   flex-shrink: 0;
-  font-size: 9.5px;
-  padding: 0 5px;
+  font-size: 9px;
+  padding: 0 4px;
 }
 
 .product-title {
   margin: 0;
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 700;
-  line-height: 1.25;
-  display: -webkit-box;
-  -webkit-line-clamp: 2;
-  -webkit-box-orient: vertical;
+  line-height: 1.2;
+  white-space: nowrap;
   overflow: hidden;
+  text-overflow: ellipsis;
   min-width: 0;
 }
 
@@ -247,13 +287,7 @@ html, body {
   background: var(--surface-alt);
 }
 
-/* Prices Card (Total-Price Split) */
-.prices-card {
-  padding: 0;
-  gap: 0;
-  overflow: hidden;
-}
-
+/* Prices Section (Total-Price Split) */
 .prices-split {
   display: grid;
   grid-template-columns: 1fr 1fr;
@@ -261,10 +295,10 @@ html, body {
 }
 
 .price-col {
-  padding: 6px 8px;
+  padding: 4px 8px;
   display: flex;
   flex-direction: column;
-  gap: 1px;
+  gap: 0.5px;
   min-width: 0;
 }
 
@@ -276,7 +310,7 @@ html, body {
 }
 
 .price-col-label {
-  font-size: 10px;
+  font-size: 9.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.04em;
@@ -284,7 +318,7 @@ html, body {
 }
 
 .price-basis {
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.03em;
@@ -293,13 +327,13 @@ html, body {
 
 .price-main {
   font-size: 17px;
-  font-weight: 700;
-  line-height: 1.15;
+  font-weight: 800;
+  line-height: 1.1;
   color: var(--text);
 }
 
 .price-sub {
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -318,12 +352,12 @@ html, body {
 }
 
 .prices-meta-col {
-  padding: 4px 8px;
+  padding: 2.5px 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--text-muted);
   min-width: 0;
 }
@@ -402,8 +436,8 @@ html, body {
   display: grid;
   grid-template-columns: 1fr 22px 26px;
   gap: 2px;
-  padding: 3px 6px 2px;
-  font-size: 9px;
+  padding: 2px 6px;
+  font-size: 8.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.03em;
@@ -426,9 +460,9 @@ html, body {
   grid-template-columns: 1fr 22px 26px;
   align-items: baseline;
   gap: 2px;
-  padding: 1.5px 6px;
-  font-size: 10.5px;
-  line-height: 1.25;
+  padding: 1px 6px;
+  font-size: 10px;
+  line-height: 1.2;
 }
 
 .sales-col-row:nth-child(even) {
@@ -452,13 +486,13 @@ html, body {
 
 .sales-age {
   text-align: right;
-  font-size: 9.5px;
+  font-size: 9px;
   color: var(--text-muted);
   white-space: nowrap;
 }
 
 .sales-col-empty {
-  padding: 8px 6px;
+  padding: 6px;
   font-size: 10px;
   color: var(--text-muted);
   text-align: center;
@@ -474,7 +508,7 @@ html, body {
   display: grid;
   grid-template-columns: 1fr 1fr;
   align-items: center;
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.03em;
@@ -487,7 +521,7 @@ html, body {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  padding: 3px 6px;
+  padding: 2px 6px;
   white-space: nowrap;
 }
 
@@ -495,7 +529,7 @@ html, body {
   display: grid;
   grid-template-columns: 1fr 1fr;
   align-items: stretch;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--surface-alt);
 }
 
 .depth-compare-row:last-child {
@@ -509,7 +543,7 @@ html, body {
 .depth-band-label {
   position: relative;
   z-index: 1;
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 700;
   color: #64748b;
   white-space: nowrap;
@@ -522,7 +556,7 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  padding: 4px 6px;
+  padding: 2px 6px;
   min-width: 0;
   overflow: hidden;
 }
@@ -554,7 +588,7 @@ html, body {
 .depth-qty {
   position: relative;
   z-index: 1;
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--text);
   white-space: nowrap;
   flex-shrink: 0;
@@ -567,7 +601,7 @@ html, body {
 .depth-cum-sm {
   position: relative;
   z-index: 1;
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 400;
   color: var(--text-muted);
 }
@@ -592,33 +626,18 @@ html, body {
   color: var(--text-muted);
 }
 
-/* My Inventory Card */
-.inv-card {
-  padding: 0;
-  overflow: hidden;
-  gap: 0;
-}
-
-.inv-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 5px 8px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
-}
-
+/* My Inventory Section */
 .inv-split {
   display: grid;
   grid-template-columns: 1fr 1fr;
+  background: var(--surface-alt);
 }
 
 .inv-col {
-  padding: 6px 8px;
+  padding: 3.5px 8px;
   display: flex;
   flex-direction: column;
-  gap: 2px;
+  gap: 0.5px;
   min-width: 0;
 }
 
@@ -633,34 +652,34 @@ html, body {
 .inv-main {
   display: flex;
   align-items: baseline;
-  gap: 5px;
+  gap: 4px;
   min-width: 0;
 }
 
-.inv-qty {
-  font-size: 13px;
+.inv-price {
+  font-size: 12px;
   font-weight: 800;
   color: var(--text);
   white-space: nowrap;
 }
 
-.inv-qty-unit {
+.inv-qty {
   font-size: 10px;
   font-weight: 600;
   color: var(--text-muted);
+  white-space: nowrap;
 }
 
-.inv-price {
-  font-size: 12px;
-  font-weight: 700;
-  color: var(--text);
-  white-space: nowrap;
+.inv-qty-unit {
+  font-size: 9.5px;
+  font-weight: 600;
+  color: var(--text-muted);
 }
 
 .inv-cue {
   font-size: 9px;
   padding: 0 4px;
-  line-height: 1.4;
+  line-height: 1.35;
   flex-shrink: 0;
 }
 
@@ -673,7 +692,7 @@ html, body {
 }
 
 .inv-sub {
-  font-size: 9.5px;
+  font-size: 9px;
   color: var(--text-muted);
   white-space: nowrap;
   overflow: hidden;
@@ -685,18 +704,18 @@ html, body {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
-  min-height: 22px;
+  min-height: 20px;
 }
 
 .inv-state-text {
-  font-size: 11px;
+  font-size: 10.5px;
   color: var(--text-muted);
   font-weight: 500;
   white-space: nowrap;
 }
 
 .inv-link {
-  font-size: 9.5px;
+  font-size: 9px;
   font-weight: 600;
   color: var(--accent);
   text-decoration: none;
@@ -779,14 +798,16 @@ html, body {
 
 /* Footer */
 .footer {
-  padding: 5px 10px;
+  padding: 3.5px 8px;
   border-top: 1px solid var(--border);
   background: var(--surface);
-  font-size: 10px;
+  font-size: 9px;
   color: var(--text-muted);
   display: flex;
   justify-content: space-between;
   align-items: center;
+  gap: 6px;
+  white-space: nowrap;
 }
 
 /* 30d Trend & Velocity Row (Issue #16) */
@@ -798,19 +819,19 @@ html, body {
 }
 
 .prices-trend-col {
-  padding: 3px 8px;
+  padding: 2.5px 8px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 4px;
-  font-size: 10px;
+  font-size: 9.5px;
   color: var(--text-muted);
   min-width: 0;
   white-space: nowrap;
 }
 
 .trend-label {
-  font-size: 9px;
+  font-size: 8.5px;
   font-weight: 700;
   text-transform: uppercase;
   letter-spacing: 0.03em;
@@ -821,7 +842,7 @@ html, body {
   display: inline-flex;
   align-items: baseline;
   gap: 3px;
-  font-size: 10px;
+  font-size: 9.5px;
   min-width: 0;
 }
 
@@ -847,21 +868,15 @@ html, body {
   font-weight: 600;
 }
 
-/* Collapsible Price History Card (Issue #17) */
-.history-controls {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  padding: 6px 8px 4px;
-  background: var(--bg);
-  border-bottom: 1px solid var(--border);
+/* Always-Visible Price History Section */
+.history-sec-hdr {
+  gap: 4px;
 }
 
 .history-pills {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
 }
 
 .history-pill {
@@ -869,11 +884,11 @@ html, body {
   background: var(--surface);
   color: var(--text-muted);
   border-radius: 999px;
-  padding: 1px 7px;
-  font-size: 10px;
+  padding: 0.5px 5.5px;
+  font-size: 9px;
   font-weight: 700;
   cursor: pointer;
-  line-height: 1.4;
+  line-height: 1.35;
 }
 
 .history-pill:hover {
@@ -890,21 +905,21 @@ html, body {
 .history-legend {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 9.5px;
-  font-weight: 600;
+  gap: 6px;
+  font-size: 8.5px;
+  font-weight: 700;
   color: var(--text-muted);
 }
 
 .legend-item {
   display: inline-flex;
   align-items: center;
-  gap: 3px;
+  gap: 2px;
 }
 
 .legend-swatch {
   display: inline-block;
-  width: 10px;
+  width: 8px;
   height: 0;
   border-top-width: 2px;
 }
@@ -920,34 +935,35 @@ html, body {
 }
 
 .history-loading {
-  padding: 8px;
+  padding: 4px 8px;
 }
 
 .history-skeleton {
-  height: 52px;
+  height: 38px;
 }
 
 .history-chart-wrap {
   position: relative;
-  padding: 6px 8px 4px;
+  padding: 4px 6px 2px;
+  background: var(--surface);
 }
 
 .history-axis-labels {
   position: absolute;
-  top: 6px;
-  bottom: 4px;
-  left: 8px;
+  top: 4px;
+  bottom: 2px;
+  left: 6px;
   display: flex;
   flex-direction: column;
   justify-content: space-between;
   pointer-events: none;
-  font-size: 9px;
+  font-size: 8px;
   color: var(--text-muted);
   line-height: 1;
 }
 
 .history-axis-labels span {
-  background: rgba(255, 255, 255, 0.85);
+  background: rgba(255, 255, 255, 0.88);
   padding: 0 2px;
   border-radius: 2px;
 }
@@ -955,7 +971,7 @@ html, body {
 .history-sparkline {
   display: block;
   width: 100%;
-  height: 52px;
+  height: 38px;
 }
 
 .spark-grid {
@@ -989,49 +1005,46 @@ html, body {
 }
 
 .history-empty {
-  padding: 14px 8px;
+  padding: 10px 8px;
   text-align: center;
-  font-size: 10.5px;
+  font-size: 10px;
   color: var(--text-muted);
 }
 
-.history-stats-split {
+.history-stat-strip {
   display: grid;
   grid-template-columns: 1fr 1fr;
+  background: var(--bg);
   border-top: 1px solid var(--border);
 }
 
-.history-stat-col {
-  padding: 4px 8px;
+.history-stat-strip-col {
+  padding: 2.5px 6px;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
-  min-width: 0;
-}
-
-.history-stat-row {
-  display: flex;
-  align-items: baseline;
+  align-items: center;
   justify-content: space-between;
-  gap: 4px;
-  font-size: 10px;
+  gap: 3px;
+  font-size: 9.5px;
   color: var(--text-muted);
+  white-space: nowrap;
   min-width: 0;
 }
 
-.history-stat-row strong {
-  color: var(--text);
-  font-weight: 700;
-  white-space: nowrap;
+.history-stat-range {
   overflow: hidden;
   text-overflow: ellipsis;
 }
 
-.history-stat-row strong.trend-up {
+.history-stat-sold {
+  color: var(--text);
+  font-weight: 700;
+}
+
+.history-stat-strip-col strong.trend-up {
   color: var(--success);
 }
 
-.history-stat-row strong.trend-down {
+.history-stat-strip-col strong.trend-down {
   color: var(--danger);
 }
 

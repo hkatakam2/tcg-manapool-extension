@@ -28,19 +28,31 @@ const state = {
   historyByWindow: {},
   historyLoading: {},
   selectedHistoryWindow: '1M',
-  historyExpanded: false,
 };
 
 const contentEl = document.getElementById('content');
 const sitePillEl = document.getElementById('site-pill');
 const refreshBtn = document.getElementById('refresh-btn');
 const footerEl = document.getElementById('footer');
+const footerShipNoteEl = document.getElementById('footer-ship-note');
 const freshnessEl = document.getElementById('freshness-text');
 
 function fmtMoney(value) {
   if (typeof value !== 'number' || !Number.isFinite(value)) return '—';
   const sign = value < 0 ? '-' : '';
   return `${sign}$${Math.abs(value).toFixed(2)}`;
+}
+
+function formatShippingSubText(basePrice, shippingPrice, { country = 'US', fallback = 'Incl. ship' } = {}) {
+  const countryPrefix = country && country !== 'US' ? `${country} ` : '';
+  if (typeof shippingPrice === 'number' && Number.isFinite(shippingPrice)) {
+    if (shippingPrice <= 0) return 'Free ship';
+    if (typeof basePrice === 'number' && Number.isFinite(basePrice) && basePrice > 0) {
+      return `${fmtMoney(basePrice)} + ${fmtMoney(shippingPrice)} ${countryPrefix}ship`;
+    }
+    return `Incl. ${fmtMoney(shippingPrice)} ${countryPrefix}ship`;
+  }
+  return fallback;
 }
 
 function escapeHtml(str) {
@@ -132,7 +144,6 @@ async function loadForUrl(url, forceRefresh = false) {
   state.historyByWindow = {};
   state.historyLoading = {};
   state.selectedHistoryWindow = '1M';
-  state.historyExpanded = false;
   if (forceRefresh) refreshBtn.classList.add('spinning');
   render();
 
@@ -190,11 +201,14 @@ function updateFooter() {
     return;
   }
   footerEl.classList.remove('hidden');
+  if (footerShipNoteEl) {
+    footerShipNoteEl.textContent = `All incl. ship · MP free ≥$${MP_US_FREE_SHIPPING_THRESHOLD}`;
+  }
   const parts = [];
-  if (c.fetchedAt) parts.push(`Checked ${timeAgo(c.fetchedAt)}`);
+  if (c.fetchedAt) parts.push(`${timeAgo(c.fetchedAt)}`);
   if (c.catalogAsOf) {
     const asOfMs = Date.parse(c.catalogAsOf);
-    if (!Number.isNaN(asOfMs)) parts.push(`MP export ${timeAgo(asOfMs)}`);
+    if (!Number.isNaN(asOfMs)) parts.push(`MP ${timeAgo(asOfMs)}`);
   }
   freshnessEl.textContent = parts.join(' · ') || 'Ready';
 }
@@ -283,13 +297,13 @@ function renderRecentSalesCard(tcgSales, mpSales) {
 
   if (!hasTcg && !hasMp) {
     return `
-      <details class="card depth-card" open>
-        <summary class="depth-summary">
+      <section class="ledger-section">
+        <div class="ledger-sec-hdr">
           <span class="section-title">Recent Sales</span>
           <span class="pill pill-muted">Unavailable</span>
-        </summary>
+        </div>
         <div class="sales-empty">No recent sales data available for TCGplayer or Mana Pool.</div>
-      </details>
+      </section>
     `;
   }
 
@@ -333,17 +347,16 @@ function renderRecentSalesCard(tcgSales, mpSales) {
   const mpUnits = hasMp ? (mpSales.totalUnitsSold ?? 0) : 0;
 
   return `
-    <details class="card depth-card" open>
-      <summary class="depth-summary">
+    <section class="ledger-section">
+      <div class="ledger-sec-hdr">
         <span class="section-title">Recent Sales</span>
         <span class="pill pill-muted mono">Avg ${summaryTcg} (${tcgUnits}) · ${summaryMp} (${mpUnits})</span>
-      </summary>
+      </div>
       <div class="sales-split">
         ${renderRecentSalesColumn('col-divider', hasTcg, tcgRowsHtml)}
         ${renderRecentSalesColumn('', hasMp, mpRowsHtml)}
       </div>
-      <div class="depth-note">Both incl. ship (MP: +${fmtMoney(MP_US_SEALED_SHIPPING)} &lt;$${MP_US_FREE_SHIPPING_THRESHOLD}, free ≥$${MP_US_FREE_SHIPPING_THRESHOLD})</div>
-    </details>
+    </section>
   `;
 }
 
@@ -434,20 +447,19 @@ function renderDualDepthCard(tcgListings, mpDepth) {
   }).join('');
 
   return `
-    <details class="card depth-card" open>
-      <summary class="depth-summary">
+    <section class="ledger-section" title="${escapeHtml(footerNote)}">
+      <div class="ledger-sec-hdr">
         <span class="section-title">Market Depth</span>
         <span class="pill pill-muted mono">TCG ${tcgQtyText} · MP ${mpQtyText}</span>
-      </summary>
+      </div>
       <div class="depth-compare-table">
         <div class="depth-compare-header">
-          <span class="col-divider"><span>Price</span><span>TCGplayer</span></span>
-          <span><span>Mana Pool</span><span>Band</span></span>
+          <span class="col-divider"><span>Price</span><span>TCG</span></span>
+          <span><span>MP</span><span>Band</span></span>
         </div>
         ${rowsHtml}
       </div>
-      <div class="depth-note">${footerNote}</div>
-    </details>
+    </section>
   `;
 }
 
@@ -456,18 +468,30 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
   const hasLoadedTcgListings = Boolean(tcgDepth?.listingsLoaded);
   let tcgLowestTotal = null;
   let tcgSubText = '—';
+  let tcgTitle = 'No TCGplayer total price available';
   if (hasLoadedTcgListings) {
     tcgLowestTotal = tcgListings?.lowestTotalPrice ?? null;
     if (tcgLowestTotal != null) {
-      tcgSubText =
-        tcgListings?.topListings?.[0]?.shippingPrice === 0 ? 'Free shipping' : 'Incl. shipping';
+      const top = tcgListings?.topListings?.[0] || null;
+      tcgSubText = top
+        ? formatShippingSubText(top.price, top.shippingPrice, { fallback: 'Incl. ship' })
+        : 'Incl. ship';
+      if (top && typeof top.shippingPrice === 'number' && top.shippingPrice > 0 && typeof top.price === 'number') {
+        tcgTitle = `Item ${fmtMoney(top.price)} + ${fmtMoney(top.shippingPrice)} ship = ${fmtMoney(tcgLowestTotal)}`;
+      } else if (top && top.shippingPrice === 0) {
+        tcgTitle = `Item ${fmtMoney(top.price ?? tcgLowestTotal)} (Free shipping)`;
+      } else {
+        tcgTitle = 'Lowest total price including shipping';
+      }
     }
   } else if (tcg?.lowestPriceWithShipping != null) {
     tcgLowestTotal = tcg.lowestPriceWithShipping;
-    tcgSubText = 'Incl. shipping';
+    tcgSubText = 'Incl. ship';
+    tcgTitle = 'Lowest total price including shipping';
   } else if (tcg?.lowestPrice != null) {
     tcgLowestTotal = tcg.lowestPrice;
     tcgSubText = 'Item only (excl. ship)';
+    tcgTitle = 'Item price only (excluding shipping)';
   }
   const tcgQtyText = tcgListings
     ? tcgListings.isPartial
@@ -500,26 +524,27 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
     mpLowestTotal == null
       ? 'No Mana Pool total price available'
       : mpLowestShip > 0
-        ? `Item ${fmtMoney(mpLowestBase)} + ${fmtMoney(mpLowestShip)} ship = ${fmtMoney(mpLowestTotal)}`
+        ? `Item ${fmtMoney(mpLowestBase)} + ${fmtMoney(mpLowestShip)} ship = ${fmtMoney(mpLowestTotal)} (free ≥$${mpThreshold})`
         : `Item ${fmtMoney(mpLowestBase)} (Free shipping ≥$${mpThreshold})`;
   const mpSubText =
     mpLowestTotal == null
       ? '—'
-      : mpLowestShip > 0
-        ? `+${fmtMoney(mpLowestShip)} ${mpLowestCountry === 'CA' ? 'CA ' : ''}ship (&lt;$${mpThreshold})`
-        : `Free ship (≥$${mpThreshold})`;
+      : formatShippingSubText(mpLowestBase, mpLowestShip, {
+          country: mpLowestCountry,
+          fallback: 'Incl. ship',
+        });
   const mpQtyText = mp?.availableQuantity ?? mpDepth?.totalQuantity ?? '—';
 
   return `
-    <section class="card prices-card">
+    <section class="ledger-section prices-section">
       <div class="prices-split">
         <div class="price-col col-divider">
           <div class="price-col-head">
             <span class="price-col-label">TCGplayer</span>
             <span class="price-basis">Total</span>
           </div>
-          <div class="price-main mono" title="Lowest total price including shipping">${fmtMoney(tcgLowestTotal)}</div>
-          <div class="price-sub">${tcgSubText}</div>
+          <div class="price-main mono" title="${escapeHtml(tcgTitle)}">${fmtMoney(tcgLowestTotal)}</div>
+          <div class="price-sub">${escapeHtml(tcgSubText)}</div>
         </div>
         <div class="price-col">
           <div class="price-col-head">
@@ -527,7 +552,7 @@ function renderPricesCard(tcg, mp, mpDepth, tcgDepth) {
             <span class="price-basis">Total</span>
           </div>
           <div class="price-main mono" title="${escapeHtml(mpTitle)}">${fmtMoney(mpLowestTotal)}</div>
-          <div class="price-sub">${mpSubText}</div>
+          <div class="price-sub">${escapeHtml(mpSubText)}</div>
         </div>
       </div>
       <div class="prices-meta-split">
@@ -661,10 +686,7 @@ function renderMyInventoryColumn(inv, marketLow, extraClass) {
     const cueHtml = cue
       ? `<span class="pill ${cue.tone === 'success' ? 'pill-success' : 'pill-muted'} mono inv-cue">${escapeHtml(cue.label)}</span>`
       : '';
-    const subText =
-      inv.shippingPrice > 0 && typeof inv.price === 'number'
-        ? `${fmtMoney(inv.price)} + ${fmtMoney(inv.shippingPrice)} ship`
-        : 'Free ship';
+    const subText = formatShippingSubText(inv.price, inv.shippingPrice, { fallback: 'Free ship' });
     const tooltip =
       inv.shippingPrice > 0 && typeof inv.price === 'number'
         ? `${qty} listed · ${fmtMoney(inv.price)} + ${fmtMoney(inv.shippingPrice)} ship = ${fmtMoney(price)}`
@@ -674,13 +696,13 @@ function renderMyInventoryColumn(inv, marketLow, extraClass) {
       <div class="${cls}" title="${escapeHtml(tooltip)}">
         <div class="inv-top">
           <div class="inv-main">
-            <span class="inv-qty mono">${qty}<span class="inv-qty-unit">u</span></span>
             <span class="inv-price mono">${fmtMoney(price)}</span>
+            <span class="inv-qty mono">${qty}<span class="inv-qty-unit">u</span></span>
           </div>
           ${cueHtml}
         </div>
         <div class="inv-bottom">
-          <span class="inv-sub">${subText}</span>
+          <span class="inv-sub">${escapeHtml(subText)}</span>
           ${
             manageUrl
               ? `<a class="inv-link" href="${escapeHtml(manageUrl)}" target="_blank" rel="noopener noreferrer">Edit ↗</a>`
@@ -730,8 +752,8 @@ function renderMyInventoryCard(c) {
       : `TCG ${tcgUnits} · MP ${mpUnits}`;
 
   return `
-    <section class="card inv-card">
-      <div class="inv-header">
+    <section class="ledger-section">
+      <div class="ledger-sec-hdr">
         <span class="section-title">My Inventory</span>
         <span class="pill pill-muted mono">${summaryText}</span>
       </div>
@@ -744,7 +766,7 @@ function renderMyInventoryCard(c) {
 }
 
 function renderHistorySparklineSvg(tcg, mp) {
-  const model = buildSparklineModel({ tcg, mp, width: 324, height: 52, padX: 4, padY: 6 });
+  const model = buildSparklineModel({ tcg, mp, width: 324, height: 40, padX: 4, padY: 5 });
   if (!model.hasData) {
     return `<div class="history-empty">No landed sales recorded in this timeframe.</div>`;
   }
@@ -757,14 +779,14 @@ function renderHistorySparklineSvg(tcg, mp) {
     model.tcg.polyline
       ? `<polyline class="spark-line spark-tcg" points="${model.tcg.polyline}" />`
       : model.tcg.dot
-        ? `<circle class="spark-dot spark-tcg-dot" cx="${model.tcg.dot.cx}" cy="${model.tcg.dot.cy}" r="2.6" />`
+        ? `<circle class="spark-dot spark-tcg-dot" cx="${model.tcg.dot.cx}" cy="${model.tcg.dot.cy}" r="2.4" />`
         : '';
 
   const mpShape =
     model.mp.polyline
       ? `<polyline class="spark-line spark-mp" points="${model.mp.polyline}" />`
       : model.mp.dot
-        ? `<circle class="spark-dot spark-mp-dot" cx="${model.mp.dot.cx}" cy="${model.mp.dot.cy}" r="2.6" />`
+        ? `<circle class="spark-dot spark-mp-dot" cx="${model.mp.dot.cx}" cy="${model.mp.dot.cy}" r="2.4" />`
         : '';
 
   return `
@@ -774,8 +796,8 @@ function renderHistorySparklineSvg(tcg, mp) {
         ${sameBounds ? '' : `<span>${escapeHtml(minLabel)}</span>`}
       </div>
       <svg class="history-sparkline" viewBox="0 0 ${model.width} ${model.height}" preserveAspectRatio="none" role="img" aria-label="Price history sparkline">
-        <line class="spark-grid" x1="0" y1="6" x2="${model.width}" y2="6" />
-        <line class="spark-grid" x1="0" y1="${model.height - 6}" x2="${model.width}" y2="${model.height - 6}" />
+        <line class="spark-grid" x1="0" y1="5" x2="${model.width}" y2="5" />
+        <line class="spark-grid" x1="0" y1="${model.height - 5}" x2="${model.width}" y2="${model.height - 5}" />
         ${tcgShape}
         ${mpShape}
       </svg>
@@ -783,25 +805,20 @@ function renderHistorySparklineSvg(tcg, mp) {
   `;
 }
 
-function renderHistoryStatsCol(stats, extraClass = '') {
-  const cls = `history-stat-col${extraClass ? ` ${extraClass}` : ''}`;
+function renderHistoryStatsCol(stats, label, extraClass = '') {
+  const cls = `history-stat-strip-col mono${extraClass ? ` ${extraClass}` : ''}`;
   if (!stats) {
-    return `
-      <div class="${cls}">
-        <div class="history-stat-row"><span>Change</span><span class="mono trend-flat">—</span></div>
-        <div class="history-stat-row"><span>Range</span><span class="mono trend-flat">—</span></div>
-        <div class="history-stat-row"><span>Sold</span><span class="mono trend-flat">—</span></div>
-      </div>
-    `;
+    return `<div class="${cls}" title="No ${escapeHtml(label)} history in this timeframe"><span class="trend-flat">—</span></div>`;
   }
   const trend = formatTrendPct(stats.changePct);
   const rangeText = formatCompactRange(stats.minPrice, stats.maxPrice);
-  const soldText = `${stats.totalUnitsSold}${stats.isTruncated ? '+' : ''}`;
+  const soldText = `${stats.totalUnitsSold}${stats.isTruncated ? '+' : ''}u`;
+  const title = `${label} (${stats.window}): Change ${trend.text} · Range ${rangeText} · ${stats.totalUnitsSold}${stats.isTruncated ? '+' : ''} units sold`;
   return `
-    <div class="${cls}">
-      <div class="history-stat-row"><span>Change</span><strong class="mono ${trend.cls}">${trend.text}</strong></div>
-      <div class="history-stat-row"><span>Range</span><strong class="mono">${escapeHtml(rangeText)}</strong></div>
-      <div class="history-stat-row"><span>Sold</span><strong class="mono">${escapeHtml(soldText)}</strong></div>
+    <div class="${cls}" title="${escapeHtml(title)}">
+      <strong class="${trend.cls}">${trend.text}</strong>
+      <span class="history-stat-range">${escapeHtml(rangeText)}</span>
+      <strong class="history-stat-sold">${escapeHtml(soldText)}</strong>
     </div>
   `;
 }
@@ -811,80 +828,56 @@ function renderHistoryBodyInner() {
   const data = state.historyByWindow[winKey] || null;
   const isLoading = Boolean(state.historyLoading[winKey]);
 
+  if (isLoading && !data) {
+    return `
+      <div class="history-loading">
+        <div class="skeleton history-skeleton"></div>
+      </div>
+    `;
+  }
+
+  const tcg = data?.tcgplayer ?? null;
+  const mp = data?.manapool ?? null;
+  return `
+    ${renderHistorySparklineSvg(tcg, mp)}
+    <div class="history-stat-strip">
+      ${renderHistoryStatsCol(tcg, 'TCGplayer', 'col-divider')}
+      ${renderHistoryStatsCol(mp, 'Mana Pool', '')}
+    </div>
+  `;
+}
+
+function renderHistoryCard() {
+  const winKey = state.selectedHistoryWindow;
   const pillsHtml = HISTORY_WINDOW_KEYS.map((key) => {
     const active = key === winKey;
     return `<button type="button" class="history-pill${active ? ' active' : ''}" data-window="${key}" aria-pressed="${active}">${key}</button>`;
   }).join('');
 
-  let bodyHtml;
-  if (isLoading && !data) {
-    bodyHtml = `
-      <div class="history-loading">
-        <div class="skeleton history-skeleton"></div>
-      </div>
-    `;
-  } else {
-    const tcg = data?.tcgplayer ?? null;
-    const mp = data?.manapool ?? null;
-    bodyHtml = `
-      ${renderHistorySparklineSvg(tcg, mp)}
-      <div class="history-stats-split">
-        ${renderHistoryStatsCol(tcg, 'col-divider')}
-        ${renderHistoryStatsCol(mp, '')}
-      </div>
-    `;
-  }
-
   return `
-    <div class="history-controls">
-      <div class="history-pills" role="group" aria-label="Price history timeframe">
-        ${pillsHtml}
+    <section id="history-card" class="ledger-section history-section">
+      <div class="ledger-sec-hdr history-sec-hdr">
+        <span class="section-title">History</span>
+        <div class="history-pills" role="group" aria-label="Price history timeframe">
+          ${pillsHtml}
+        </div>
+        <div class="history-legend" title="TCGplayer solid blue · Mana Pool dashed purple">
+          <span class="legend-item"><span class="legend-swatch swatch-tcg"></span>T</span>
+          <span class="legend-item"><span class="legend-swatch swatch-mp"></span>M</span>
+        </div>
       </div>
-      <div class="history-legend">
-        <span class="legend-item"><span class="legend-swatch swatch-tcg"></span>TCG</span>
-        <span class="legend-item"><span class="legend-swatch swatch-mp"></span>MP</span>
-      </div>
-    </div>
-    ${bodyHtml}
-    <div class="depth-note">Both incl. ship (TCG w/ ship · MP US sealed shipping)</div>
-  `;
-}
-
-function renderHistoryCard() {
-  const pillText = state.historyExpanded ? state.selectedHistoryWindow : '1M–1Y';
-  return `
-    <details id="history-card" class="card depth-card history-card"${state.historyExpanded ? ' open' : ''}>
-      <summary class="depth-summary">
-        <span class="section-title">Price History</span>
-        <span id="history-summary-pill" class="pill pill-muted mono">${pillText}</span>
-      </summary>
       <div id="history-card-body">
         ${renderHistoryBodyInner()}
       </div>
-    </details>
+    </section>
   `;
 }
 
 function wireHistoryEvents() {
-  const detailsEl = document.getElementById('history-card');
-  if (detailsEl && !detailsEl.dataset.bound) {
-    detailsEl.dataset.bound = '1';
-    detailsEl.addEventListener('toggle', () => {
-      state.historyExpanded = detailsEl.open;
-      const pill = document.getElementById('history-summary-pill');
-      if (pill) {
-        pill.textContent = state.historyExpanded ? state.selectedHistoryWindow : '1M–1Y';
-      }
-      if (detailsEl.open && !state.historyByWindow[state.selectedHistoryWindow]) {
-        loadHistory(state.selectedHistoryWindow, false);
-      }
-    });
-  }
-
-  const bodyEl = document.getElementById('history-card-body');
-  if (bodyEl && !bodyEl.dataset.bound) {
-    bodyEl.dataset.bound = '1';
-    bodyEl.addEventListener('click', (event) => {
+  const cardEl = document.getElementById('history-card');
+  if (cardEl && !cardEl.dataset.bound) {
+    cardEl.dataset.bound = '1';
+    cardEl.addEventListener('click', (event) => {
       const btn = event.target.closest('.history-pill');
       if (!btn) return;
       const winKey = btn.dataset.window;
@@ -903,9 +896,13 @@ function updateHistoryUi() {
   if (trendRow) {
     trendRow.innerHTML = renderPricesTrendInner();
   }
-  const pill = document.getElementById('history-summary-pill');
-  if (pill) {
-    pill.textContent = state.historyExpanded ? state.selectedHistoryWindow : '1M–1Y';
+  const cardEl = document.getElementById('history-card');
+  if (cardEl) {
+    cardEl.querySelectorAll('.history-pill').forEach((btn) => {
+      const active = btn.dataset.window === state.selectedHistoryWindow;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
   }
   const bodyEl = document.getElementById('history-card-body');
   if (bodyEl) {
@@ -952,25 +949,27 @@ function renderComparison(c) {
   }
 
   return `
-    <section class="card product-bar">
-      <div class="product-bar-main">
-        ${c.setCode ? `<span class="pill pill-muted mono product-set">${escapeHtml(c.setCode)}</span>` : ''}
-        <h1 class="product-title" title="${escapeHtml(productTitle)}">${escapeHtml(productTitle)}</h1>
-      </div>
-      ${
-        counterpartUrl
-          ? `<a class="btn-compact" href="${escapeHtml(counterpartUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(counterpartLabel)}">${counterpartShortLabel}</a>`
-          : ''
-      }
-    </section>
+    <div class="ledger">
+      <section class="ledger-product-bar">
+        <div class="product-bar-main">
+          ${c.setCode ? `<span class="pill pill-muted mono product-set">${escapeHtml(c.setCode)}</span>` : ''}
+          <h1 class="product-title" title="${escapeHtml(productTitle)}">${escapeHtml(productTitle)}</h1>
+        </div>
+        ${
+          counterpartUrl
+            ? `<a class="btn-compact" href="${escapeHtml(counterpartUrl)}" target="_blank" rel="noopener noreferrer" title="${escapeHtml(counterpartLabel)}">${counterpartShortLabel}</a>`
+            : ''
+        }
+      </section>
 
-    ${notices.map((n) => `<div class="notice-box">${n}</div>`).join('')}
+      ${notices.map((n) => `<div class="notice-box ledger-notice">${n}</div>`).join('')}
 
-    ${renderPricesCard(tcg, mp, c.manapoolDepth, c.tcgplayerDepth)}
-    ${renderMyInventoryCard(c)}
-    ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales)}
-    ${renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth)}
-    ${renderHistoryCard()}
+      ${renderPricesCard(tcg, mp, c.manapoolDepth, c.tcgplayerDepth)}
+      ${renderMyInventoryCard(c)}
+      ${renderDualDepthCard(c.tcgplayerDepth?.listings, c.manapoolDepth)}
+      ${renderRecentSalesCard(c.tcgplayerDepth?.latestSales, c.manapoolSales)}
+      ${renderHistoryCard()}
+    </div>
   `;
 }
 
